@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use strum::VariantArray;
 
+use crate::agent::tree::ChildHandle;
 use crate::event::registry::SessionEventType;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::provider::account::record::ProviderAccountId;
@@ -176,6 +177,14 @@ pub struct TranscriptRunFacts {
     )]
     #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
     pub actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The provider helper this run belongs to, even on a page without its creation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildHandle")]
+    pub provider_child_handle: Option<ChildHandle>,
     /// The account the run was admitted under, as its creation named it.
     #[serde(
         default,
@@ -206,6 +215,9 @@ pub struct TranscriptRunFactsFold {
     /// Who the run's first event naming anyone names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// The provider helper this run belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_child_handle: Option<ChildHandle>,
     /// The account the run was admitted under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_provider_account_id: Option<ProviderAccountId>,
@@ -221,6 +233,7 @@ pub struct TranscriptRunFactsFold {
 /// The facts of a run no event has been folded into yet.
 pub const UNFOLDED_TRANSCRIPT_RUN_FACTS: TranscriptRunFactsFold = TranscriptRunFactsFold {
     actor: None,
+    provider_child_handle: None,
     admitted_provider_account_id: None,
     state_event_type: None,
     is_rewound: false,
@@ -269,12 +282,18 @@ pub fn fold_transcript_run_facts(
         return facts.clone();
     }
     let actor = facts.actor.clone().or_else(|| beat.actor.cloned());
-    let admitted_provider_account_id = facts.admitted_provider_account_id.clone().or_else(|| {
-        (RunStateEventType::of(beat.event_type).map(RunStateEventType::state)
-            == Some(RUN_INITIAL_STATE))
-        .then(|| admitted_provider_account_id_of(beat.payload))
-        .flatten()
+    let creation = beat.payload.filter(|_| {
+        RunStateEventType::of(beat.event_type).map(RunStateEventType::state)
+            == Some(RUN_INITIAL_STATE)
     });
+    let provider_child_handle = facts.provider_child_handle.clone().or_else(|| {
+        let handle = creation?.get("providerChild")?.get("childHandle")?;
+        ChildHandle::deserialize(handle).ok()
+    });
+    let admitted_provider_account_id = facts
+        .admitted_provider_account_id
+        .clone()
+        .or_else(|| admitted_provider_account_id_of(creation));
     let mut state_event_type = facts.state_event_type;
     let mut is_rewound = facts.is_rewound;
     if beat.event_type == TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE {
@@ -287,6 +306,7 @@ pub fn fold_transcript_run_facts(
     }
     let folded = TranscriptRunFactsFold {
         actor,
+        provider_child_handle,
         admitted_provider_account_id,
         state_event_type,
         is_rewound,

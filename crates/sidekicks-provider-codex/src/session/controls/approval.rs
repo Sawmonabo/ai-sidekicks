@@ -1,5 +1,4 @@
 //! Send the stored reviewer assessment to the exact conversation that was blocked.
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -18,13 +17,9 @@ use crate::lifecycle::CodexDriver;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::CodexService;
-use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, CodexUnansweredCause};
-use crate::session::establishment::mcp_read::CodexCall;
-use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
-use crate::thread::view::request_thread_reading;
-use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
+use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 
 impl CodexDriver {
     /// Resolve the independent route before Codex accepts the one-use override. An idle
@@ -221,70 +216,11 @@ async fn send_approval(
 ) -> Result<Option<IdleApproval>, CodexError> {
     let connection = reading.connection?;
     let service = reading.service;
-    let call = CodexCall::new(&service, &reading.provider_account_id, &connection)?;
-    let detail = "This approval does not belong to the open conversation.";
-    let changed = || CodexError::Transport {
-        detail: detail.to_owned(),
-        cause: None,
-    };
-    // A loaded helper is already registered on this actor's root. Before
-    // reattaching a resting helper, prove that same ancestry with Codex.
-    if !reading.requested.loaded {
-        let payer = call.hold()?;
-        let mut seen = HashSet::new();
-        let mut parent = None;
-        let mut current = thread_id.clone();
-        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
-            while current != reading.thread_id {
-                if !seen.insert(current.clone()) {
-                    return Err(changed());
-                }
-                let next = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
-                    .await?
-                    .filter(|thread| {
-                        thread.id.as_ref() == Some(&current)
-                            && (current != thread_id
-                                || (thread.can_accept_direct_input
-                                    && thread.multi_agent_version == CodexMultiAgentVersion::V1))
-                    })
-                    .and_then(|thread| thread.spawned_by)
-                    .ok_or_else(changed)?;
-                if current == thread_id {
-                    parent = Some(next.clone());
-                }
-                current = next;
-            }
-            Ok::<_, CodexError>(())
-        })
-        .await
-        .map_err(|error| CodexError::transport_failure(detail, error))??;
-        call.check()?;
-        drop(payer);
-        let parent = parent.ok_or_else(changed)?;
-        call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
-            thread_id: thread_id.clone(),
-            source: CodexHelperReopen::Approval {
-                parent,
-                root: reading.thread_id.clone(),
-                account: reading.provider_account_id.clone(),
-                connection: Arc::clone(&connection),
-            },
-            reply,
-        })
-        .await??;
-    }
-    let _payer = call.hold()?;
-    if !service.registered_on(inbound, &reading.thread_id)
-        || !service.registered_on(inbound, &thread_id)
-    {
-        return Err(changed());
-    }
     let running = if thread_id == reading.thread_id {
         reading.is_turn_in_flight
     } else {
         reading.requested.helper_turn_in_flight
     };
-    hook_admission.verify(&service)?;
     let conversation = IdleConversation {
         session_id: inbound.session_id(),
         inbound: inbound.clone(),
@@ -297,6 +233,16 @@ async fn send_approval(
         provider_account_id: reading.provider_account_id,
         connection: Arc::clone(&connection),
     };
+    if !reading.requested.loaded {
+        conversation.reopen_helper(&service).await?;
+    }
+    let _payer = service.hold_payer(&conversation.provider_account_id, &connection)?;
+    conversation.verify(
+        inbound,
+        &service,
+        &conversation.root_thread_id,
+        &conversation.provider_account_id,
+    )?;
     let pending = PendingApproval {
         denied: params.run_id,
         bind_recipient: params.bind_recipient,

@@ -7,6 +7,7 @@
 // A run's own events are the ones whose payload names it as `runId`. An intervention names the run
 // it targets as `targetRunId` and is not the run's own, and neither is a person's message steering
 // it: neither names who acts for the run.
+import { validateChildHandle } from "../generated/agent/tree.js";
 import type { ProviderAccountId } from "../generated/provider/account/record.js";
 import { RUN_INITIAL_STATE, RUN_TERMINAL_STATES, type RunState } from "../generated/run/state.js";
 import { START_OF_LOG_POSITION } from "../generated/session/id.js";
@@ -91,11 +92,10 @@ export function foldTranscriptRunFacts(
     return facts;
   }
   const actor = facts.actor ?? beat.actor ?? undefined;
+  const creation = runStateOfEventType(beat.type) === RUN_INITIAL_STATE ? beat.payload : undefined;
   const admittedProviderAccountId =
-    facts.admittedProviderAccountId ??
-    (runStateOfEventType(beat.type) === RUN_INITIAL_STATE
-      ? admittedProviderAccountIdOf(beat.payload)
-      : undefined);
+    facts.admittedProviderAccountId ?? admittedProviderAccountIdOf(creation);
+  const providerChildHandle = facts.providerChildHandle ?? providerChildHandleOf(creation);
   let { stateEventType, isRewound } = facts;
   if (beat.type === TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE) {
     isRewound = true;
@@ -105,6 +105,7 @@ export function foldTranscriptRunFacts(
   }
   if (
     actor === facts.actor &&
+    providerChildHandle === facts.providerChildHandle &&
     admittedProviderAccountId === facts.admittedProviderAccountId &&
     stateEventType === facts.stateEventType &&
     isRewound === facts.isRewound
@@ -113,11 +114,21 @@ export function foldTranscriptRunFacts(
   }
   return {
     ...(actor === undefined ? {} : { actor }),
+    ...(providerChildHandle === undefined ? {} : { providerChildHandle }),
     ...(admittedProviderAccountId === undefined ? {} : { admittedProviderAccountId }),
     ...(stateEventType === undefined ? {} : { stateEventType }),
     isRewound,
     foldedThroughSequence: beat.sequence,
   };
+}
+
+/** The native helper's stable identity on a run creation, also used for paged transcripts. */
+export function providerChildHandleOf(
+  creation: Readonly<Record<string, unknown>> | undefined,
+): TranscriptRunFacts["providerChildHandle"] {
+  const child = creation?.["providerChild"];
+  if (typeof child !== "object" || child === null || !("childHandle" in child)) return undefined;
+  return validateChildHandle(child.childHandle) ? child.childHandle : undefined;
 }
 
 /** The state the run's controls read: the state it last entered, a rewind notwithstanding. */

@@ -7,26 +7,28 @@ use std::sync::Arc;
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
-use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::hook_pauses::PausedRole;
 use sidekicks_provider::driver::native_helpers::{
     HelperMessage, HelperRewind, HelperRewindResult, IdleHelperSend, IdleHelperTarget,
-    NativeHelpers, PeerToolCheck, compose_helper_followup,
+    NativeHelpers, PeerToolCheck,
 };
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
     HelperStopOutcome, HelperStopParams, ReattachHelpersParams, ResumeRunOutcome, SteerRank,
     SteerTurnEndedError, WaitingMessage, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_provider::port::agent_tree_lookup::AgentTreeHelper;
 use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::TURN_INTERRUPT_METHOD;
-use crate::hooks::pause::CodexHookPause;
+use crate::hooks::pause::{CodexHookPause, HelperResume};
+use crate::intervention::CodexSteerTarget;
 use crate::run::control::CodexRunControl;
 use crate::run::routes::CodexHelperRoute;
 use crate::run::turn_interrupt::{
@@ -42,7 +44,6 @@ use crate::transport::connection::CodexAppServerConnection;
 use crate::turn_evidence::CodexTurnStatus;
 
 use crate::CodexDriver;
-use crate::session::establishment::continuation::ask_codex_helper_again;
 
 // A command cleanup uses the connection and exact turn that answered the stop.
 struct HelperCleanup {
@@ -88,9 +89,22 @@ impl NativeHelpers for CodexDriver {
         views.peer_tool_check(session, agent)
     }
 
+    fn can_reopen_helper(&self, helper: &AgentTreeHelper) -> bool {
+        // Named agents have a path. An unnamed candidate still needs Codex's
+        // explicit direct-input permission on its own thread after reattachment.
+        helper.provider_path.is_none()
+    }
+
     fn idle_helper(&self, target: IdleHelperTarget) -> BoxFuture<'_, Option<IdleHelperSend>> {
         Box::pin(async move {
-            let parts = self.run_parts(target.parent).ok()?;
+            let parts = match target.direct_owner {
+                Some(agent) => match self.agents.live(agent) {
+                    Some((session, parts)) if session == target.session_id => parts,
+                    Some(_) => return None,
+                    None => Arc::clone(self.parts().ok()?),
+                },
+                None => self.run_parts(target.parent).ok()?,
+            };
             let inbound = parts.slots.require_live(target.session_id).ok()?;
             loop {
                 let selected =
@@ -123,27 +137,19 @@ impl NativeHelpers for CodexDriver {
         })
     }
 
-    fn needs_helper_followup(&self, run_id: RunId) -> bool {
+    fn can_steer_helper(&self, run_id: RunId, origin: OutboundTextOrigin) -> bool {
         self.run_parts(run_id).is_ok_and(|parts| {
-            parts
-                .run_routes
-                .helper_route(run_id)
-                .is_some_and(|route| !route.has_hooks)
+            parts.run_routes.helper_route(run_id).is_some_and(|route| {
+                route.can_steer_directly()
+                    || (origin == OutboundTextOrigin::SystemNarration && route.has_hooks)
+            })
         })
-    }
-
-    fn helper_followup(
-        &self,
-        subagent_id: &SubagentId,
-        content: &MessageContent,
-    ) -> MessageContent {
-        compose_helper_followup(&ask_codex_helper_again(subagent_id.as_str()), content)
     }
 }
 
 impl CodexRunControl {
-    /// A native helper cannot take direct turn input. Its next hook delivers a steer, or the
-    /// pending call takes it as a denial. A bare resume just releases the pending calls.
+    /// Steer the exact held turn before denying its calls. Helpers without
+    /// direct input use their hook. A bare resume releases pending calls.
     pub(crate) async fn send_helper_messages(
         &self,
         run_id: RunId,
@@ -152,19 +158,46 @@ impl CodexRunControl {
         rank: SteerRank,
     ) -> Result<ResumeRunOutcome, DriverError> {
         let session_id = route.session_id;
-        let messages = try_join_all(messages.into_iter().map(|message| {
-            HelperMessage::resolve(&*self.dependencies.attachments, &session_id, message)
-        }))
-        .await?;
-        let _control = self.dependencies.run_routes.control_helper(run_id)?;
-        if !self.dependencies.run_routes.controls_helper(run_id, &route) {
+        let routes = &self.dependencies.run_routes;
+        let (_control, input) = if !messages.is_empty() && route.can_steer_directly() {
+            let control = routes.control_helper(run_id)?;
+            let inbound = self.dependencies.slots.require_live(session_id)?;
+            self.steer_waiting(
+                &inbound,
+                CodexSteerTarget::Helper {
+                    route: Box::new(route.clone()),
+                    pauses: Arc::clone(&self.dependencies.helper_pauses),
+                    held: true,
+                },
+                session_id,
+                run_id,
+                messages,
+            )
+            .await?;
+            (control, HelperResume::Steered)
+        } else {
+            if messages
+                .iter()
+                .any(|message| message.origin == OutboundTextOrigin::HumanText)
+            {
+                return Err(SteerTurnEndedError { run_id }.into());
+            }
+            let waiting = try_join_all(messages.into_iter().map(|message| {
+                HelperMessage::resolve(&*self.dependencies.attachments, &session_id, message)
+            }))
+            .await?;
+            (
+                routes.control_helper(run_id)?,
+                HelperResume::Hook(waiting, rank),
+            )
+        };
+        if !routes.controls_helper(run_id, &route) {
             return Err(SteerTurnEndedError { run_id }.into());
         }
         let ended = self.dependencies.helper_pauses.resume(
             &route.thread_id,
             &CodexHookPause::helper(session_id, run_id),
-            messages,
-            rank,
+            input,
         )?;
         self.dependencies
             .run_routes
@@ -687,6 +720,8 @@ mod tests {
         run_routes.bind_helper_run(
             helper_run,
             crate::run::routes::CodexHelperRoute {
+                multi_agent_version:
+                    crate::service::supervisor::routing::CodexMultiAgentVersion::V1,
                 mcp_generation: None,
                 approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 session_id: params.session_id,

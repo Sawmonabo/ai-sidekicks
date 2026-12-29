@@ -1,8 +1,8 @@
 //! The held lead's continue a relaunch carries: composed from the answers the person gave while
 //! the daemon's restart held the session's lead, the lead's own and those of the helpers beneath
 //! it, and from each paused run the person continued, each helper beneath it and the lead itself,
-//! with the words its kept messages make, once no answer is still owed it, each answer's continue
-//! mark claimed before the driver is called and given back when the driver fails or defers, or
+//! with only the lead's waiting words. Once no answer is still owed, each answer's continue
+//! mark is claimed before the driver is called and given back when the driver fails or defers, or
 //! later tells the queue it did not carry the continue, so the next relaunch carries it again.
 
 use std::collections::{HashMap, HashSet};
@@ -86,31 +86,30 @@ pub trait OrphanedAnswerSource<Id>: Send + Sync {
     }
 }
 
-/// The messages a paused run's continue kept for its held lead's continue, and the words they
-/// make, each file a line naming its path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct KeptWords {
-    /// The kept messages, delivered with their run once a continue carried their words.
-    pub(crate) message_ids: Vec<QueueItemId>,
-    /// The words they make.
-    pub(crate) words: String,
+/// The lead's own input and the queue reservations held until recovery.
+/// Helper messages stay on their original runs for direct delivery.
+#[derive(Default)]
+pub(crate) struct KeptInput {
+    /// Only messages addressed to the lead can contribute text or attachments.
+    pub(crate) lead_words: Option<String>,
+    /// The exact messages reserved by each paused run.
+    pub(crate) reservations: HashMap<RunId, Vec<QueueItemId>>,
 }
 
-/// Delivers a paused run's kept messages once its held lead's continue carried their words, under
-/// the session's transition lock alone, before the runs the resume named are settled.
+/// Settle the queue reservations under the session's transition lock.
 pub(crate) trait KeptMessages: Send + Sync {
-    /// Delivers each of `message_ids` still waiting with `run_id`. Fails as a read or record
-    /// fails.
+    /// Admit the lead's own messages once its provider carried the continue.
     fn deliver_carried(
         &self,
         run_id: RunId,
         message_ids: Vec<QueueItemId>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+
+    /// Return unsent messages to the helper's ordinary delivery path.
+    fn release_helper(&self, run_id: RunId, message_ids: &[QueueItemId]);
 }
 
-/// What a continue of the person's carries for the paused runs they continued, the held lead or a
-/// helper beneath it: each run's kept words, as the queue read them before the continue, and where
-/// their messages are delivered once it carried them.
+/// The queue and rollback state for one attempt to resume the held lead.
 pub(crate) struct ContinuedWords<'a> {
     /// The wait this request provisionally ended before resuming the lead.
     pub(crate) trigger: Option<(RunId, RunStateEntry)>,
@@ -118,10 +117,9 @@ pub(crate) struct ContinuedWords<'a> {
     pub(crate) waits: OnceLock<Vec<ContinuedWait>>,
     /// The exact attempt whose timeout this request can report.
     pub(crate) hand: OnceLock<RuntimeBindingId>,
-    /// Each paused run's kept words, by its run; a run with none waiting has no entry.
-    pub(crate) kept:
-        Box<dyn Fn() -> OrphanedAnswerFuture<'a, HashMap<RunId, KeptWords>> + Send + Sync + 'a>,
-    /// Delivers the kept messages of the runs a continue carried.
+    /// Read under the transition lock after identifying the actual lead.
+    pub(crate) kept: Box<dyn Fn(RunId) -> OrphanedAnswerFuture<'a, KeptInput> + Send + Sync + 'a>,
+    /// Admit the lead's messages and release helpers' reservations.
     pub(crate) messages: &'a dyn KeptMessages,
 }
 
@@ -198,7 +196,7 @@ impl Drop for PendingMarks {
 
 /// The continue a relaunch claimed for the held lead, the marks it claimed, the runs waiting on
 /// the person, every ask of theirs answered, that it continues, each beside the wait it leaves,
-/// and the kept messages of each continued run whose words it carries.
+/// and the queue reservations to settle when the provider confirms the resume.
 #[derive(Default)]
 pub(super) struct ClaimedContinue {
     pub(super) held_run_continue: Option<HeldRunContinue>,
@@ -250,7 +248,7 @@ impl ProviderSessions {
     // relaunch claimed first; a failed claim gives back the marks claimed before it. Given
     // `continued_words`, each paused run the person continued while the lead was held, each helper
     // beneath it and then the lead itself (running, no turn open, its newest turn end the cut or
-    // its messages kept), is owed too, with its kept words.
+    // its messages kept), is owed too. Only the lead receives queued words here.
     pub(super) async fn claim_held_run_continue(
         &self,
         session_id: SessionId,
@@ -396,7 +394,9 @@ impl ProviderSessions {
         if let Some(continued_words) = continued_words {
             // Another helper may have delivered these words while we waited
             // for the session transition. Read them only once we hold it.
-            let kept = (continued_words.kept)().await.map_err(orphaned_answers)?;
+            let mut kept = (continued_words.kept)(lead.run_id)
+                .await
+                .map_err(orphaned_answers)?;
             let continued = match self
                 .continued_paused_runs(session_id, lead, &continued_runs, &answered_runs, &kept)
                 .await
@@ -407,16 +407,18 @@ impl ProviderSessions {
                 }
             };
             for (run_id, subagent_id) in continued {
-                let kept = kept.get(&run_id);
-                if let Some(kept) = kept {
-                    continued_messages.push((run_id, kept.message_ids.clone()));
+                if let Some(ids) = kept.reservations.remove(&run_id) {
+                    continued_messages.push((run_id, ids));
                 }
+                let words = if run_id == lead.run_id {
+                    kept.lead_words.take()
+                } else {
+                    None
+                };
                 entries.push(ContinueEntry {
                     run_id,
                     subagent_id,
-                    answer: ContinueAnswer::Continued {
-                        words: kept.map(|kept| kept.words.clone()),
-                    },
+                    answer: ContinueAnswer::Continued { words },
                 });
             }
         }
@@ -506,7 +508,7 @@ impl ProviderSessions {
         lead: &LiveRunResume,
         live_runs: &[LiveRunResume],
         answered_runs: &[(RunId, RunState)],
-        kept: &HashMap<RunId, KeptWords>,
+        kept: &KeptInput,
     ) -> Result<Vec<(RunId, Option<SubagentId>)>, ProviderSessionError> {
         let mut candidates: Vec<(RunId, Option<SubagentId>, bool)> = live_runs
             .iter()
@@ -526,13 +528,17 @@ impl ProviderSessions {
                 } else {
                     return None;
                 };
-                Some((run.run_id, subagent_id, kept.contains_key(&run.run_id)))
+                Some((
+                    run.run_id,
+                    subagent_id,
+                    kept.reservations.contains_key(&run.run_id),
+                ))
             })
             .collect();
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // The helpers' words first, then the lead's own.
+        // Name resumed helpers before the lead's own input.
         candidates.sort_by_key(|(_, subagent_id, _)| subagent_id.is_none());
         let delivered = lock(&self.continues.delivered)
             .get(&session_id)

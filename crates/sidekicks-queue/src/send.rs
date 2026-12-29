@@ -173,16 +173,10 @@ pub(crate) enum SendTarget {
         AppendCancellation,
         Vec<sidekicks_store::database::statement::WriteStatement>,
     ),
-    /// Retry a not-delivered item in its original queue.
-    Retry(QueueItemId, Option<ChildHandle>),
+    /// Retry an undelivered lead item.
+    Retry(QueueItemId),
     /// Continue an interruption whose trigger and version have already been checked.
     Limit(LimitRelease),
-}
-
-impl SendTarget {
-    fn retry(item: QueueItemRecord) -> Self {
-        Self::Retry(item.id, item.child_handle)
-    }
 }
 
 /// Writes a person's sends, edits and retries; the caller holds the queue's session lock.
@@ -227,7 +221,7 @@ impl QueueSends {
             Some(SendTarget::Undo) => is_resend = true,
             Some(SendTarget::Guarded(cancel)) => cancel_before_queue = Some(cancel),
             Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
-            Some(SendTarget::Retry(id, handle)) => retries = Some((id, handle)),
+            Some(SendTarget::Retry(id)) => retries = Some(id),
             Some(SendTarget::Limit(release)) => limit = Some(release),
             Some(SendTarget::First(destination)) => first_send = Some(destination),
             Some(SendTarget::Turn(turn)) => retry_turn = Some((turn, Vec::new())),
@@ -306,7 +300,7 @@ impl QueueSends {
                 },
                 item: new_item(session_id, &item, run_id, None, retries.is_some()),
                 route,
-                retries: retries.as_ref().map(|(id, _)| *id),
+                retries,
                 attachments: attachments.clone(),
             };
             if canceled
@@ -330,9 +324,9 @@ impl QueueSends {
                 }
                 Err(SendFailure::RouteChanged) => return Err(run_changed(session_id).into()),
                 Err(SendFailure::RetryChanged) => {
-                    let (id, handle) = retries.expect("only a retry has a retry guard");
+                    let id = retries.expect("only a retry has a retry guard");
                     // The agent took the failed message after all, or another retry replaced it.
-                    let left = self.replacement_target(session_id, id, handle).await?;
+                    let left = self.replacement_target(session_id, id, None).await?;
                     return Err(left_queue_refusal(&left).into());
                 }
                 Err(SendFailure::Error(error)) => return Err(*error),
@@ -398,13 +392,8 @@ impl QueueSends {
         device_id: DeviceId,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
-        let handle = message
-            .body
-            .followup
-            .as_ref()
-            .map(|followup| followup.child_handle.clone());
         let replaces = self
-            .replacement_target(session_id, replaces_queue_item_id, handle)
+            .replacement_target(session_id, replaces_queue_item_id, None)
             .await?;
         match (&replaces.body, &replaces.state) {
             (QueueItemBody::Review { target }, RecordedQueueItemState::NotDelivered { .. }) => {
@@ -421,7 +410,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::retry(replaces)))
+                self.send(hold, item, Some(SendTarget::Retry(replaces.id)))
                     .await
             }
             (QueueItemBody::Review { .. }, RecordedQueueItemState::Queued) => Err(change_refused(
@@ -448,7 +437,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::retry(replaces)))
+                self.send(hold, item, Some(SendTarget::Retry(replaces.id)))
                     .await
             }
             (QueueItemBody::Compaction {}, RecordedQueueItemState::Queued) => Err(change_refused(
@@ -487,7 +476,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::retry(replaces)))
+                self.send(hold, item, Some(SendTarget::Retry(replaces.id)))
                     .await
             }
             (QueueItemBody::PlanMessage { .. }, RecordedQueueItemState::Queued) => {
@@ -505,7 +494,6 @@ impl QueueSends {
                     return Err(not_own_words_refusal(replaces.id).into());
                 }
                 let mut body = replaced.clone();
-                body.followup.clone_from(&message.body.followup);
                 if let Some(id) = body.answers_question_id
                     && !self
                         .deps
@@ -522,13 +510,10 @@ impl QueueSends {
                 }
                 let message = QueueSendMessage { body, ..message };
                 let item = QueueSendItem::person(message, device_id);
-                self.send(hold, item, Some(SendTarget::retry(replaces)))
+                self.send(hold, item, Some(SendTarget::Retry(replaces.id)))
                     .await
             }
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
-                if !replaces.goes_to_lead() {
-                    return Err(run_changed(session_id).into());
-                }
                 if let SendDestination::Prepared(expected) = &message.destination {
                     expected
                         .require_destination(&self.deps.admission.work_target(session_id).await?)?;
@@ -598,37 +583,19 @@ impl QueueSends {
             }
         }
         let retries = if let Some(id) = replaces {
-            let old = self
-                .replacement_target(session_id, id, item.child_handle.clone())
-                .await?;
-            match old.state {
-                RecordedQueueItemState::Queued if old.target_run_id == Some(run_id) => {
-                    if let (QueueItemBody::Message(edited), Some(original)) =
-                        (&mut item.body, old.body.as_message())
-                    {
-                        edited.bridge_task.clone_from(&original.bridge_task);
-                    }
-                    item.replaces_queue_item_id = Some(id);
-                    let edited = self.edit(hold, &old, item, Vec::new()).await;
-                    self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
-                    return edited;
+            let old = self.child_replacement(&item, id, Some(run_id)).await?;
+            if matches!(old.state, RecordedQueueItemState::Queued) {
+                if let (QueueItemBody::Message(edited), Some(original)) =
+                    (&mut item.body, old.body.as_message())
+                {
+                    edited.bridge_task.clone_from(&original.bridge_task);
                 }
-                RecordedQueueItemState::NotDelivered { .. } => {
-                    if old.body.as_message().map(|body| &body.content)
-                        != item.body.as_message().map(|body| &body.content)
-                    {
-                        return Err(not_own_words_refusal(id).into());
-                    }
-                    Some(old.id)
-                }
-                RecordedQueueItemState::Queued
-                | RecordedQueueItemState::Admitted
-                | RecordedQueueItemState::Superseded
-                | RecordedQueueItemState::Canceled
-                | RecordedQueueItemState::HandedBack { .. } => {
-                    return Err(left_queue_refusal(&old).into());
-                }
+                item.replaces_queue_item_id = Some(id);
+                let edited = self.edit(hold, &old, item, Vec::new()).await;
+                self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
+                return edited;
             }
+            Some(old.id)
         } else {
             None
         };
@@ -824,6 +791,32 @@ impl QueueSends {
                 lead_runs(reader, session_id)
             })
             .await
+    }
+
+    // Recheck an idle retry when the new run exists. Only a live hand can edit.
+    pub(crate) async fn child_replacement(
+        &self,
+        item: &NewQueueItem,
+        id: QueueItemId,
+        editing: Option<RunId>,
+    ) -> Result<QueueItemRecord, QueueError> {
+        let old = self
+            .replacement_target(item.session_id, id, item.child_handle.clone())
+            .await?;
+        match old.state {
+            RecordedQueueItemState::Queued if editing.is_some() && old.target_run_id == editing => {
+                return Ok(old);
+            }
+            RecordedQueueItemState::NotDelivered { .. } => {
+                if old.body.as_message().map(|body| &body.content)
+                    != item.body.as_message().map(|body| &body.content)
+                {
+                    return Err(not_own_words_refusal(old.id).into());
+                }
+            }
+            _ => return Err(left_queue_refusal(&old).into()),
+        }
+        Ok(old)
     }
 
     async fn replacement_target(

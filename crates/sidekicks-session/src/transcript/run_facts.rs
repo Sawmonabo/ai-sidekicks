@@ -142,6 +142,7 @@ where
                 Ok(TranscriptRunFacts {
                     run_id: *run_id,
                     actor: folded.actor,
+                    provider_child_handle: folded.provider_child_handle,
                     admitted_provider_account_id: folded.admitted_provider_account_id,
                     state_event_type: folded.state_event_type,
                     is_rewound: folded.is_rewound,

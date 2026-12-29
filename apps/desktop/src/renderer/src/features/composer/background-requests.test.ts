@@ -95,6 +95,7 @@ function headUnderLead(): ChildRunHead {
     canSteer: true,
     agentName: null,
     ask: null,
+    task: null,
     modelId: "claude-opus",
     toolCount: 0,
     tokens: 0,

@@ -102,7 +102,7 @@ pub(crate) fn handed_back_event(
         session_id: item.session_id,
         queue_item_id: item.id,
         state: AgentQueueItemHandedBackState::Value,
-        run_id: item.body.transcript_run_id(item.target_run_id),
+        run_id: item.target_run_id,
         child_handle: item.child_handle.clone(),
         handed_back_reason: reason,
     })

@@ -47,6 +47,8 @@ pub(super) enum HandRoute {
 pub(super) enum HandReply {
     Taken(RunId),
     Refused(QueueItemOutcome),
+    /// A missing opening receipt can still be settled by the exact provider echo.
+    OpeningUnanswered,
     GivenBack,
 }
 
@@ -137,9 +139,24 @@ pub(super) struct HandedMessage {
 }
 
 impl HandedMessage {
-    /// A definitive reply only needs its queue write, never another delivery.
+    /// The matching queued job still owns this hand until it dispatches or is canceled.
+    fn is_unsent(&self) -> bool {
+        !self.dispatched && self.receipt.is_none()
+    }
+
+    /// An outcome ready to write, including an unanswered opening, prevents redelivery.
     pub(super) fn is_confirmed(&self) -> bool {
         matches!(self.receipt, Some(PendingReceipt::Confirmed(_)))
+    }
+
+    /// The opening callback can be lost while its registered message is still arriving.
+    pub(super) fn awaits_opening_echo(&self, run: RunId, provider_id: QueueItemId) -> bool {
+        self.run_id == run
+            && self.provider_id == Some(provider_id)
+            && matches!(
+                self.receipt,
+                Some(PendingReceipt::Confirmed(HandReply::OpeningUnanswered))
+            )
     }
 
     /// An unfinished admission or an unanswered steer or resume.
@@ -309,20 +326,15 @@ impl DeliveryState {
         }
     }
 
-    /// Only one hook may claim the original hand. A blocked writer can follow
-    /// its release without acquiring the queue lock on every wake.
-    pub(super) fn claim_helper(
-        &mut self,
-        item: QueueItemId,
-        number: u64,
-    ) -> Option<watch::Receiver<()>> {
+    /// One provider write can claim this hand until it reports its own receipt.
+    pub(super) fn claim_helper(&mut self, item: QueueItemId, number: u64) -> Option<()> {
         let hand = self.handed.get_mut(&item)?;
         if hand.hand_number != number || self.receipts_closed || hand.receipt.is_some() {
             return None;
         }
         hand.order = Some(HandOrder::HelperHook);
         hand.receipt = Some(PendingReceipt::HelperHook);
-        Some(self.follow_hand_end(item))
+        Some(())
     }
 
     /// A priority write without an answer may still arrive first.
@@ -366,6 +378,24 @@ impl DeliveryState {
             .any(|hand| hand.run_id == run_id && matches!(hand.order, Some(HandOrder::Priority)))
     }
 
+    /// On the session chain, a failed provisional write leaves the hand in place.
+    /// Replace that result before retrying so a failed admission retains the echo.
+    pub(super) fn confirm_opening_echo(
+        &mut self,
+        item: QueueItemId,
+        run: RunId,
+        provider_id: QueueItemId,
+    ) -> bool {
+        let Some(hand) = self.handed.get_mut(&item) else {
+            return false;
+        };
+        if !hand.awaits_opening_echo(run, provider_id) {
+            return false;
+        }
+        hand.receipt = Some(PendingReceipt::Confirmed(HandReply::Taken(run)));
+        true
+    }
+
     /// Keep replies in call order until the first valid one is known. A direct
     /// answer closes the list, so duplicates and later notices cost no space.
     pub(super) fn report(&mut self, item_id: QueueItemId, reply: HandReply) {
@@ -374,7 +404,10 @@ impl DeliveryState {
         };
         let transfer = match reply {
             HandReply::Taken(id) if id != hand.run_id => Some(id),
-            HandReply::Taken(_) | HandReply::Refused(_) | HandReply::GivenBack => None,
+            HandReply::Taken(_)
+            | HandReply::Refused(_)
+            | HandReply::OpeningUnanswered
+            | HandReply::GivenBack => None,
         };
         match &mut hand.receipt {
             Some(PendingReceipt::HelperHook) if transfer.is_some() => {}
@@ -490,18 +523,50 @@ impl DeliveryState {
         let Some(hand) = self.handed.get_mut(&id) else {
             return false;
         };
-        if hand.hand_number != number || hand.dispatched || hand.receipt.is_some() {
+        if hand.hand_number != number || !hand.is_unsent() {
             return false;
         }
         hand.dispatched = true;
         true
     }
 
+    /// A question or spend hold blocks the child's queue in order. Invalidate
+    /// later unsent hands with this one so stale jobs cannot pass it. A question
+    /// may already have been answered, so request one fresh selection when
+    /// spending is allowed. The spend hold has its own release.
+    pub(super) fn release_blocked_hand(
+        &mut self,
+        item: &QueueItemRecord,
+        number: u64,
+        state: RunState,
+        allowed: bool,
+    ) -> bool {
+        let Some(hand) = self.handed.get(&item.id) else {
+            return false;
+        };
+        if hand.hand_number != number || !hand.is_unsent() {
+            return false;
+        }
+        let run_id = hand.run_id;
+        let question =
+            state == RunState::WaitingForInput && !self.takes_messages_now(state, run_id);
+        if item.goes_to_lead() || (allowed && !question) {
+            self.forget_hand(&item.id);
+            return false;
+        }
+        self.retain_hands(|pending| {
+            pending.run_id != run_id || pending.hand_number < number || !pending.is_unsent()
+        });
+        allowed
+    }
+
     /// An unsent hand can be withdrawn locally. An issued one needs the provider's answer.
     pub(super) fn drop_unsent(&mut self, id: QueueItemId, number: u64) {
-        if self.handed.get(&id).is_some_and(|hand| {
-            hand.hand_number == number && !hand.dispatched && hand.receipt.is_none()
-        }) {
+        if self
+            .handed
+            .get(&id)
+            .is_some_and(|hand| hand.hand_number == number && hand.is_unsent())
+        {
             self.forget_hand(&id);
         }
     }
@@ -523,12 +588,9 @@ impl DeliveryState {
         for item in items {
             self.next_hand_number += 1;
             let item = Borrow::<QueueItemRecord>::borrow(item);
-            // Native helper messages wait in a driver hook. They can be withdrawn until the
-            // callback takes them, and never survive as part of the lead process's next turn.
-            let route = if item
-                .body
-                .as_message()
-                .is_some_and(|message| message.followup.is_none())
+            // Let the driver reclaim a waiting hook message or report a direct
+            // write as taken. Neither belongs to the lead's next turn.
+            let route = if item.body.as_message().is_some()
                 && item
                     .child_handle
                     .as_ref()
@@ -704,6 +766,21 @@ impl DeliveryState {
             return Some(SteerRank::NextStep);
         }
         (takes_next_turn_now && state == RunState::WaitingForInput).then_some(SteerRank::AfterTurn)
+    }
+
+    /// A child's steer belongs to the current run. Use the same rule for
+    /// selection and dispatch, including a question opened between them.
+    pub(super) fn accepts_hand(
+        &self,
+        run_id: RunId,
+        state: RunState,
+        item: &QueueItemRecord,
+    ) -> bool {
+        if item.goes_to_lead() {
+            super::accepts_steer(state)
+        } else {
+            self.takes_messages_now(state, run_id)
+        }
     }
 
     /// Whether an interrupt holding `run_id` stops a hand at `rank`: every hand but one for after

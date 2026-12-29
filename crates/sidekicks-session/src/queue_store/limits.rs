@@ -8,7 +8,6 @@ use rusqlite::named_params;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -109,12 +108,7 @@ impl QueueItemReader<'_> {
     ) -> rusqlite::Result<Vec<PendingLimit>> {
         static READ: LazyLock<String> = LazyLock::new(|| {
             format!(
-            "SELECT q.end_event_id, q.device_id, q.child_handle, e.run_id, r.run_version, r.state,
-                    q.child_handle IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM queue_items i
-                        WHERE i.session_id=q.session_id AND i.child_handle=q.child_handle
-                          AND i.state='{}' AND i.target_run_id <> e.run_id
-                          AND json_extract(i.payload,'$.followup.childRunId')=e.run_id)
+            "SELECT q.end_event_id, q.device_id, q.child_handle, e.run_id, r.run_version, r.state
              FROM queue_limit_releases q
              LEFT JOIN session_events e ON e.session_id=q.session_id AND e.id=q.end_event_id AND {}
              LEFT JOIN runs r ON r.session_id=q.session_id AND r.run_id=e.run_id
@@ -125,7 +119,6 @@ impl QueueItemReader<'_> {
                      AND json_extract(e.payload, '$.trigger')='tokenLimit'))
              WHERE q.session_id=@session AND q.consumed=0
              ORDER BY q.child_handle IS NOT NULL, e.sequence",
-            <&'static str>::from(QueueItemState::Queued),
             readable_event_sql("e"),
             <&'static str>::from(RunState::Interrupted),
             SessionEventType::AgentRunInterrupted.as_str(),
@@ -145,10 +138,6 @@ impl QueueItemReader<'_> {
                 let Some(version) = row.get(4)? else {
                     return Ok(PendingLimit::Expired(key));
                 };
-                // The parent already has words for this exact helper run.
-                if row.get::<_, bool>(6)? {
-                    return Ok(PendingLimit::Expired(key));
-                }
                 Ok(PendingLimit::Current(LimitRelease {
                     run_id: text_column(row, 3, |text| RunId::new(&text))?,
                     version,

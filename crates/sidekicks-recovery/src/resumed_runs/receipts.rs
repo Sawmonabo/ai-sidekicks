@@ -1,32 +1,42 @@
-//! Match a lead's waiting queue items with its provider's conversation at restart or stop.
+//! Match waiting queue items with their provider conversation at restart or stop.
 //! A continue can send several messages under its first id. Each plan delivery has its own id.
 
 use std::error::Error;
 
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::message_handing::PlanHandMoment;
-use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::provider_session::held_run_continue::HeldContinueMessages;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::engine::settle::WaitingReceipts;
-use sidekicks_session::run::read::LiveRun;
+use sidekicks_session::run::pause::find_run_receipts;
+use sidekicks_session::run::read::{LiveRun, SessionRun};
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 /// The queue ids whose provider record can settle a pending delivery.
 pub(crate) struct WaitingMessages {
-    session_id: SessionId,
-    run_id: RunId,
+    /// The session and run the provider should have received the inputs on.
+    pub(crate) target: SessionRun,
     messages: Vec<QueueItemId>,
     builds: Vec<QueueItemId>,
     seeds: Vec<QueueItemId>,
 }
 
 impl WaitingMessages {
+    /// Direct helper writes already exclude held and unsent items. A terminal
+    /// helper can have an outstanding receipt even with no live run left.
+    pub(crate) fn direct(target: SessionRun, writes: &[QueueItemRecord]) -> Self {
+        Self {
+            target,
+            messages: writes.iter().map(|item| item.id).collect(),
+            builds: Vec::new(),
+            seeds: Vec::new(),
+        }
+    }
+
     /// A held continuation owns its own receipts. A seed can be in flight only at
     /// start, since admission commits with the run entering `running`.
     pub(crate) fn of(
@@ -61,8 +71,7 @@ impl WaitingMessages {
             }
         }
         (!messages.is_empty() || !builds.is_empty() || !seeds.is_empty()).then_some(Self {
-            session_id,
-            run_id,
+            target: SessionRun { session_id, run_id },
             messages,
             builds,
             seeds,
@@ -85,12 +94,12 @@ impl WaitingMessages {
     /// A continue, a build steer and a seed opening each need their own receipt.
     pub(crate) async fn read(
         self,
+        reads: &DatabaseReadPool,
         driver: &dyn ProviderDriver,
         retry: Option<&QueueDelivery>,
     ) -> WaitingReceipts {
         let Self {
-            session_id,
-            run_id,
+            target: SessionRun { session_id, run_id },
             messages,
             mut builds,
             seeds,
@@ -114,13 +123,7 @@ impl WaitingMessages {
                     .map(|id| (vec![id], Some(PlanMessageKind::Seed))),
             )
         {
-            let result = driver
-                .find_taken_messages(FindTakenMessagesParams {
-                    session_id,
-                    run_id: Some(run_id),
-                    message_ids: ids.clone(),
-                })
-                .await;
+            let result = find_run_receipts(reads, driver, session_id, run_id, ids.clone()).await;
             match result {
                 Ok(found) => {
                     for id in ids {

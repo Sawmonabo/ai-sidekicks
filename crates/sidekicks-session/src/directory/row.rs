@@ -323,6 +323,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentToolCallCompleted
         | SessionEventType::AgentToolCallFailed
         | SessionEventType::AgentSubagentStarted
+        | SessionEventType::AgentSubagentProgress
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
         | SessionEventType::AgentSubagentBackgrounded

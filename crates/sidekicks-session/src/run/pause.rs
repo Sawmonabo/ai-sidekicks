@@ -27,9 +27,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::run_control::{
-    FindTakenMessagesParams, PauseRunParams, ResumeRunParams, TakenMessages,
-};
+use sidekicks_provider::driver::run_control::{PauseRunParams, ResumeRunParams, TakenMessages};
 use sidekicks_provider::port::run_pause::{
     ContinuedMessages, ContinuedMessagesError, ContinuedRead, RunPauses, SessionOpening,
 };
@@ -52,6 +50,9 @@ use crate::run::read::{
 };
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
+
+mod receipts;
+pub use receipts::find_run_receipts;
 
 // The version guard is the one companion of a pause's or a resume's move.
 const VERSION_GUARD_COMPANION_INDEX: usize = 0;
@@ -341,8 +342,8 @@ impl RunPauseControl {
     /// which the continue owes its continuation; a failed read fails with [`RunPauseError::Read`]
     /// or [`RunPauseError::Pool`], nothing moved. A provider's helper the restart cut, whose
     /// session's opening was deferred because its lead is still held, calls no driver: its
-    /// waiting messages are kept for its lead's continue to carry as its words, it moves to
-    /// `running`, and the lead's continue is handed to the queue, the answer not waiting on it.
+    /// messages stay reserved for direct delivery, it moves to `running`, and the queue
+    /// handles its lead's recovery asynchronously.
     /// A lead whose session's opening was deferred because a run beneath it waits on the person
     /// calls no driver either: its waiting messages are kept and it moves to `running`, its
     /// continue carrying them going with the person's answer that frees the session.
@@ -364,7 +365,7 @@ impl RunPauseControl {
         let _run_hold = self.run_lock.acquire(run_id).await;
         let session = OnceLock::new();
         let session = &session;
-        // Set when the run is a helper whose held lead's continue carries it.
+        // Set when continuing the helper may free its held lead.
         let is_held_lead_continue = OnceLock::new();
         let is_held_lead_continue = &is_held_lead_continue;
         let is_hold_lost = OnceLock::new();
@@ -410,10 +411,9 @@ impl RunPauseControl {
                             },
                         )
                         .await?;
-                    // A helper the restart cut under a lead still held with no process, or the
-                    // lead itself while a run beneath it waits on the person: the lead's continue
-                    // carries it, its waiting messages kept as its words. A lead's continue goes
-                    // with the answer that frees it, so only a helper's is handed now.
+                    // Reserve messages until the last wait is lifted. Only the lead's own
+                    // words accompany the restart. A helper's resume can free the lead,
+                    // after which the queue can deliver directly to the helper.
                     if deferred && (!is_helper || is_continuation_owed) {
                         let hold = continued.hold_session(session_id).await;
                         let read = continued
@@ -579,14 +579,15 @@ impl RunPauseControl {
             return Err(RunRefusal::NotFound { run_id }.into());
         }
         let driver = resolve_live_run_driver(&self.providers, run_id, bound)?;
-        let found = driver
-            .find_taken_messages(FindTakenMessagesParams {
-                session_id,
-                run_id: Some(run_id),
-                message_ids: kept.clone(),
-            })
-            .await
-            .map_err(RunPauseError::Driver)?;
+        let found = find_run_receipts(
+            &self.pool,
+            driver.as_ref(),
+            session_id,
+            run_id,
+            kept.clone(),
+        )
+        .await
+        .map_err(RunPauseError::Driver)?;
         let taken: Vec<_> = kept
             .into_iter()
             .filter(|id| found.taken.contains(id))
@@ -637,13 +638,14 @@ impl RunPauseControl {
         let driver = resolve_live_run_driver(&self.providers, run_id, bound)?;
         let mut first_error = None;
         for message_ids in writes {
-            let found = driver
-                .find_taken_messages(FindTakenMessagesParams {
-                    session_id: run.session_id,
-                    run_id: Some(run_id),
-                    message_ids: message_ids.clone(),
-                })
-                .await;
+            let found = find_run_receipts(
+                &self.pool,
+                driver.as_ref(),
+                run.session_id,
+                run_id,
+                message_ids.clone(),
+            )
+            .await;
             let settled = match found {
                 Ok(TakenMessages { taken, unreadable }) => {
                     let known: Vec<_> = message_ids

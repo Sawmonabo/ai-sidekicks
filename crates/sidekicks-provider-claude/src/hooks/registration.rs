@@ -365,6 +365,7 @@ pub(crate) fn compose_claude_initialize_request(
                 .collect(),
         ),
         per_task_stop_affordance: Some(true),
+        forward_subagent_text: None,
         sdk_mcp_server_configs: in_process_servers
             .iter()
             .any(|name| name == DAEMON_TOOL_SERVER_NAME)

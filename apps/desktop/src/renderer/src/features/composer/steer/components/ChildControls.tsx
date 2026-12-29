@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useMemo, useRef } from "react";
+import { useContext, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -45,8 +45,9 @@ import {
 } from "../../run/controls/contributions/commands.js";
 import { checkPauseOutcome } from "../../run/controls/services/dispatch.js";
 import { SteerBox } from "./SteerBox.js";
+import { steerFormsFor } from "../forms.js";
 
-/** The child's working line. A helper is addressed through its parent, a separate run directly. */
+/** The child's working line. Steer always addresses the child's own queue. */
 export function ChildControls(props: ChildConversationProps): React.JSX.Element {
   const { child, sessionStore, isFocused } = props;
   const { bridge, draftStore } = props.context;
@@ -139,6 +140,8 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     [clock],
   );
   const { heldDraft, reading } = useHeldDraft(bridge, sessionStore, draftStore, child.childHandle);
+  const forms = steerFormsFor(sessionStore.heldValues);
+  const returned = useSyncExternalStore(forms.subscribe, () => forms.nextEdit(child.childHandle));
   const editing = useServeComposerRequests(
     sessionStore,
     draftStore,
@@ -207,8 +210,9 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         />
       ) : null}
       {child.kind === "run" ? <GoalEditorDialog bridge={bridge} session={sessionStore} /> : null}
-      {!child.head.canSteer ? null : (
+      {!child.head.canSteer && !heldDraft.hasContent && !editing && !returned ? null : (
         <SteerBox
+          canSteer={child.head.canSteer}
           bridge={bridge}
           heldDraft={heldDraft}
           lineCaret={lineCaret}

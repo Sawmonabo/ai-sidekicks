@@ -2,7 +2,7 @@
 //! while the lead runs, each answer once, and owes it again to the next resume when the provider
 //! refused the one that carried it or resumed without continuing the lead, never once the provider
 //! carried it, though the resume's runs could not be settled or its binding recorded after. A
-//! paused helper the person continued counts as answered, carrying its kept words, and a lead the
+//! paused helper counts as answered but keeps its input for direct delivery, and a lead the
 //! person continued behind a waiting helper goes on with that helper's answer, carrying its own.
 
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ use super::super::{Opening, WAIT};
 use super::insert_run_event;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{
-    ContinuedWords, KeptMessages, KeptWords, OwedAnswer,
+    ContinuedWords, KeptInput, KeptMessages, OwedAnswer,
 };
 use crate::provider_session::test_opening::read_notices;
 
@@ -52,9 +52,12 @@ enum AcceptedResumeFailure {
     RunsUnsettledOnProcessUp,
 }
 
-// The kept messages a carried continue delivered, by helper run.
+// Track lead deliveries separately from helper reservations released for direct delivery.
 #[derive(Default)]
-struct DeliveredMessages(Mutex<Vec<(RunId, Vec<QueueItemId>)>>);
+struct DeliveredMessages {
+    carried: Mutex<Vec<(RunId, Vec<QueueItemId>)>>,
+    released: Mutex<Vec<(RunId, Vec<QueueItemId>)>>,
+}
 
 // While the lead still waits on an ask of its own the answer resumes nothing; once its every ask
 // is answered, one resume carries the answer and moves the lead on from its wait, and neither a
@@ -177,7 +180,7 @@ async fn a_carried_continue_that_fails_after_keeps_its_answer_claimed(
 
 // Two paused helpers the person continues one after the other: the first continue resumes
 // nothing while the second still holds the lead, and the second's carries one member naming both
-// helpers, the first with its kept words, whose messages are delivered with it. Killed by the lead
+// helpers. The first helper retains its own message for direct delivery. Killed by the lead
 // continued after the first helper's continue (a resume before the second), and by a continued
 // helper left out of the member.
 #[tokio::test]
@@ -204,15 +207,13 @@ async fn two_paused_helpers_continue_their_lead_once_both_are_continued() {
         trigger: None,
         waits: OnceLock::new(),
         hand: OnceLock::new(),
-        kept: Box::new(move || {
+        kept: Box::new(move |run_id| {
+            assert_eq!(run_id, lead);
             Box::pin(async move {
-                Ok(HashMap::from([(
-                    first,
-                    KeptWords {
-                        message_ids: vec![message_id],
-                        words: "check the tests first".to_owned(),
-                    },
-                )]))
+                Ok(KeptInput {
+                    lead_words: None,
+                    reservations: HashMap::from([(first, vec![message_id])]),
+                })
             })
         }),
         messages: &delivered,
@@ -257,9 +258,7 @@ async fn two_paused_helpers_continue_their_lead_once_both_are_continued() {
             ContinueEntry {
                 run_id: first,
                 subagent_id: helper_id("helper-1"),
-                answer: ContinueAnswer::Continued {
-                    words: Some("check the tests first".to_owned()),
-                },
+                answer: ContinueAnswer::Continued { words: None },
             },
             ContinueEntry {
                 run_id: second,
@@ -268,7 +267,8 @@ async fn two_paused_helpers_continue_their_lead_once_both_are_continued() {
             },
         ]
     );
-    assert_eq!(*lock(&delivered.0), [(first, vec![message_id])]);
+    assert!(lock(&delivered.carried).is_empty());
+    assert_eq!(*lock(&delivered.released), [(first, vec![message_id])]);
 }
 
 // A lead the person continued while a helper beneath it waited on them, the lead's waiting message
@@ -320,15 +320,13 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         trigger: None,
         waits: OnceLock::new(),
         hand: OnceLock::new(),
-        kept: Box::new(move || {
+        kept: Box::new(move |run_id| {
+            assert_eq!(run_id, lead);
             Box::pin(async move {
-                Ok(HashMap::from([(
-                    lead,
-                    KeptWords {
-                        message_ids: vec![message_id],
-                        words: "check the logs".to_owned(),
-                    },
-                )]))
+                Ok(KeptInput {
+                    lead_words: Some("check the logs".to_owned()),
+                    reservations: HashMap::from([(lead, vec![message_id])]),
+                })
             })
         }),
         messages: &delivered,
@@ -349,7 +347,7 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         trigger: None,
         waits: OnceLock::new(),
         hand: OnceLock::new(),
-        kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
+        kept: Box::new(|_| Box::pin(async { Ok(KeptInput::default()) })),
         messages: &delivered,
     };
     resume_with_words(&opening, &nothing_kept)
@@ -378,7 +376,8 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
             },
         ]
     );
-    assert_eq!(*lock(&delivered.0), [(lead, vec![message_id])]);
+    assert_eq!(*lock(&delivered.carried), [(lead, vec![message_id])]);
+    assert!(lock(&delivered.released).is_empty());
 }
 // The fixture with its later run ended, so the earlier one is the session's only lead, one card
 // answered on that lead owed to its continue, and every continue a resume or restart carried.
@@ -438,7 +437,7 @@ async fn resume_after_answer(opening: &Opening) -> Result<(), ProviderSessionErr
         trigger: None,
         waits: OnceLock::new(),
         hand: OnceLock::new(),
-        kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
+        kept: Box::new(|_| Box::pin(async { Ok(KeptInput::default()) })),
         messages: &no_messages,
     };
     resume_with_words(opening, &continued_words).await
@@ -461,12 +460,16 @@ async fn resume_with_words(
 }
 
 impl KeptMessages for DeliveredMessages {
+    fn release_helper(&self, run_id: RunId, message_ids: &[QueueItemId]) {
+        lock(&self.released).push((run_id, message_ids.to_vec()));
+    }
+
     fn deliver_carried(
         &self,
         run_id: RunId,
         message_ids: Vec<QueueItemId>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.0).push((run_id, message_ids));
+        lock(&self.carried).push((run_id, message_ids));
         async { Ok(()) }.boxed()
     }
 }

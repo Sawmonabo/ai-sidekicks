@@ -21,10 +21,9 @@ use crate::wire::integer::SafeInt;
 use crate::wire::text::FreeFormText;
 use crate::wire::{False, Never, True};
 
-/// Sends a message onto one child's own queue (`agent.childRun.steer`), where it waits for the
-/// child's next step as a pending row the lead's queue verbs reach with `childHandle`. It names
-/// the helper by its session and handle, so it reaches a helper whose parent run has ended, and it
-/// answers as `agent.queueItem.create` does.
+/// Sends directly to one child's queue (`agent.childRun.steer`). Queue controls
+/// use its `childHandle` and the response matches `agent.queueItem.create`.
+/// A finished child needs a provider that can open its next turn directly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -334,6 +333,8 @@ pub struct AgentChildRunStopAllResponse {
 pub enum AgentChildRunControlRefusedReason {
     /// The child has ended; an interrupt instead answers the state it finished in.
     ChildEnded,
+    /// The provider cannot deliver a message to this child directly.
+    DirectInputUnavailable,
     /// The provider refused the act.
     ProviderRefused,
 }
@@ -341,7 +342,7 @@ pub enum AgentChildRunControlRefusedReason {
 ts_constants! {
     /// The handle no longer names a child of this run.
     AGENT_CHILD_RUN_NOT_FOUND_CODE = RefusalCode::AgentChildRunNotFound;
-    /// The refusal of a child control: the child has ended or the provider refused the act. A
+    /// A child ended, direct input is unavailable, or the provider refused the control. A
     /// handle that names no child of the run is `agent.childRun.notFound`, and a hold lost before
     /// a continue is a result, never this refusal.
     AGENT_CHILD_RUN_CONTROL_REFUSED_CODE = RefusalCode::AgentChildRunControlRefused;

@@ -251,7 +251,7 @@ impl ProviderSessions {
         Ok(())
     }
 
-    /// Continues the lead with its held answers and the words of the runs the person continued.
+    /// Continues the lead with its held answers and its own waiting words.
     /// A refusal leaves the answers for the next resume.
     pub(crate) async fn resume_after_answer(
         &self,

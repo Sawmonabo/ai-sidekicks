@@ -54,9 +54,9 @@ pub trait ContinuedMessages: Send + Sync {
 
     /// Hands the continue of `session_id`'s lead, which the restart holds, to the queue's own task
     /// once the person continued `helper_run_id`, a paused helper beneath it the restart cut, now
-    /// written `running` with its messages kept: the lead continues once no other helper holds it,
-    /// carrying every continued helper's words, and a failed continue moves the helper back to
-    /// `paused` with its words kept. Never called under the session's hold or a run's write.
+    /// written `running` with its messages reserved. Once no other helper holds the lead,
+    /// recovery releases those messages for direct delivery to the helper. A refusal restores
+    /// its pause and leaves them waiting. Called outside the session hold and run write.
     fn continue_held_lead(&self, session_id: SessionId, helper_run_id: RunId);
 
     /// Takes the queue's own per-session lock on `session_id`, which every hand and take-back of a

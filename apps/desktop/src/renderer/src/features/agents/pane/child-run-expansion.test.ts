@@ -28,6 +28,7 @@ function expansionReply(
 ): TranscriptChildRunExpandResponse {
   const base = {
     runId: childRunId,
+    earlierRunIds: [] as RunId[],
     parentRunId: PARENT_RUN_ID,
     state: "running",
     entries: Array.from(

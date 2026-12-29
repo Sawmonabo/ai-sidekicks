@@ -188,6 +188,8 @@ impl AgentTreeSweep {
                         subagent_id,
                         child_run_id: Some(run_id),
                         parent_tool_call_id: None,
+                        task: None,
+                        is_launch: false,
                         source_epoch: None,
                         source_position: None,
                     })

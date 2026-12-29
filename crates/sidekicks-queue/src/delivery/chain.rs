@@ -19,16 +19,19 @@ use sidekicks_provider::driver::run_control::SteerRank;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemOutcome, QueueItemRecord, RecordedQueueItemState,
 };
+use sidekicks_session::run::agent::RunAgentReader;
+use sidekicks_session::run::read::RunStateReader;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::delivery::bridge::requires_recipient;
-use crate::delivery::run_end::failed_delivery_outcome;
+use crate::delivery::run_end::{failed_delivery, failed_delivery_outcome};
 use crate::delivery::state::{
     DeliveryState, HandReply, HandRoute, LeadHoldId, PendingChecks, PendingReceipt,
 };
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
-use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, accepts_steer, steer_of};
+use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, steer_of};
 use crate::read;
 
 /// One session's jobs in push order, and the run a `Hand` or `ToolBoundary` job is inside its
@@ -234,11 +237,8 @@ impl QueueDelivery {
         }
     }
 
-    // Steers the item `hand` carries into `run_id`, unless an interrupt now holds the run and stops
-    // the hand, its choice then deciding the item, or a hold the session's lead other than
-    // `behind_hold`, the item then waiting for its release; either way it waits unhanded. The run
-    // is marked in flight for the driver call, which either hold waits out. A hand behind a
-    // compaction the driver refuses waits unhanded too.
+    // Recheck interrupts and holds before dispatch. A refusal behind a
+    // compaction leaves the item waiting for its own start.
     async fn hand(
         &self,
         session_id: SessionId,
@@ -274,11 +274,15 @@ impl QueueDelivery {
             }
             if !allowed
                 || state.holds_followers(run_id)
-                || (behind_hold.is_none() && !accepts_steer(run.state))
+                || (behind_hold.is_none() && !state.accepts_hand(run_id, run.state, &item))
                 || state.is_hand_stopped_by_interrupt(run_id, payload.rank)
                 || (item.goes_to_lead() && state.is_lead_held_beyond(session_id, behind_hold))
             {
-                state.drop_unsent(item.id, number);
+                let recheck = state.release_blocked_hand(&item, number, run.state, allowed);
+                drop(state);
+                if recheck {
+                    self.hand_followers(session_id, run_id);
+                }
                 return Ok(());
             }
             if !state.dispatch_hand(item.id, number) {
@@ -319,12 +323,8 @@ impl QueueDelivery {
         }
     }
 
-    // Makes every steer in send order before any is awaited, then settles each that failed; one the
-    // driver sent stays handed and waiting until the provider's record of it. An interrupt that now
-    // holds the run and stops a hand decides its item instead, which waits unhanded for its choice,
-    // since the provider drops a steer when its turn is aborted; an undo or a compaction that now
-    // holds the session's lead leaves them unhanded for its release. The run is marked in flight
-    // for the driver calls, which either hold waits out.
+    // Issue boundary steers in order before awaiting any. Interrupts and
+    // lead holds release unsent items for the choice or the next hand.
     async fn steer_at_boundary(
         &self,
         session_id: SessionId,
@@ -356,22 +356,29 @@ impl QueueDelivery {
             let mut state = self.lock_state();
             let is_lead_held = state.lead_holds.contains_key(&session_id);
             let mut sent = Vec::new();
+            let mut recheck = false;
             for (number, hand) in (first..).zip(hands) {
                 if !allowed
                     || state.holds_followers(run_id)
                     || (is_lead_held && hand.item.goes_to_lead())
-                    || !accepts_steer(run.state)
+                    || !state.accepts_hand(run_id, run.state, &hand.item)
                     || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
                 {
-                    state.drop_unsent(hand.item.id, number);
+                    recheck |= state.release_blocked_hand(&hand.item, number, run.state, allowed);
                 } else if state.dispatch_hand(hand.item.id, number) {
                     sent.push((number, hand));
                 }
             }
+            if !sent.is_empty() {
+                chain_of(&state, session_id).mark_in_flight(Some(run_id));
+            }
+            drop(state);
+            if recheck {
+                self.hand_followers(session_id, run_id);
+            }
             if sent.is_empty() {
                 return;
             }
-            chain_of(&state, session_id).mark_in_flight(Some(run_id));
             sent.into_iter()
                 .map(|(number, hand)| ((number, hand.item), hand.payload))
                 .unzip()
@@ -516,14 +523,20 @@ impl QueueDelivery {
         let original = {
             let mut state = self.lock_state();
             if let Some(hand) = state.hand_of(&item_id) {
-                if hand.session_id != session_id
-                    || expected_hand != Some(hand.hand_number)
-                    || hand.is_confirmed()
-                {
+                if hand.session_id != session_id || expected_hand != Some(hand.hand_number) {
                     return Ok(());
                 }
                 let original = hand.run_id;
-                state.report(item_id, reply);
+                if hand.is_confirmed() {
+                    let (HandReply::Taken(run), Some(provider_id)) = (reply, provider_id) else {
+                        return Ok(());
+                    };
+                    if !state.confirm_opening_echo(item_id, run, provider_id) {
+                        return Ok(());
+                    }
+                } else {
+                    state.report(item_id, reply);
+                }
                 Some(original)
             } else if let HandReply::Taken(run_id) = reply {
                 state
@@ -593,9 +606,8 @@ impl QueueDelivery {
                     .await?
                 && !self.is_handed(&item_id)
                 && self
-                    .read_run(run_id)
+                    .receipt_matches(session_id, item.target_run_id, run_id)
                     .await?
-                    .is_some_and(|run| run.session_id == session_id)
             {
                 let was_failed = matches!(item.state, RecordedQueueItemState::NotDelivered { .. });
                 self.admit_undelivered(item, run_id).await?;
@@ -618,6 +630,34 @@ impl QueueDelivery {
         }
     }
 
+    // The provider can report a later turn, but a receipt from a parent
+    // or sibling in the same session cannot admit this conversation's words.
+    async fn receipt_matches(
+        &self,
+        session: SessionId,
+        original: Option<RunId>,
+        recipient: RunId,
+    ) -> Result<bool, DeliveryError> {
+        self.shared
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                if !RunStateReader::new(&snapshot)
+                    .read_run(&recipient)?
+                    .is_some_and(|run| run.session_id == session)
+                {
+                    return Ok(false);
+                }
+                match original {
+                    Some(run) => Ok(RunAgentReader::new(&snapshot)
+                        .same_conversation(&session, &run, &recipient)?),
+                    None => Ok(true),
+                }
+            })
+            .await
+    }
+
     /// Retry only recorded callbacks. The first one with a valid owner wins.
     /// Rejecting all transfers leaves the original hand exactly as it was.
     pub(super) async fn record_reply(
@@ -626,7 +666,7 @@ impl QueueDelivery {
         item_id: QueueItemId,
     ) -> Result<bool, DeliveryError> {
         let (original, reply) = loop {
-            let (number, run_id) = {
+            let (number, source, run_id) = {
                 let state = self.lock_state();
                 let Some(hand) = state.hand_of(&item_id) else {
                     return Ok(false);
@@ -639,7 +679,7 @@ impl QueueDelivery {
                         let Some(id) = runs.front() else {
                             return Ok(false);
                         };
-                        (hand.hand_number, id)
+                        (hand.hand_number, hand.run_id, id)
                     }
                     Some(PendingReceipt::Confirmed(reply)) => break (hand.run_id, reply.clone()),
                     Some(PendingReceipt::Unanswered | PendingReceipt::HelperHook) | None => {
@@ -648,15 +688,21 @@ impl QueueDelivery {
                 }
             };
             let valid = self
-                .read_run(run_id)
-                .await?
-                .is_some_and(|run| run.session_id == session_id);
+                .receipt_matches(session_id, Some(source), run_id)
+                .await?;
             self.lock_state()
                 .resolve_transfer(item_id, number, run_id, valid);
         };
         match reply {
             HandReply::Taken(run_id) => self.admit_taken(item_id, run_id).await?,
             HandReply::Refused(outcome) => self.record_refusal(item_id, outcome).await?,
+            HandReply::OpeningUnanswered => {
+                self.record_refusal(
+                    item_id,
+                    failed_delivery(QueueItemDeliveryFailureCause::NotReturned, None),
+                )
+                .await?;
+            }
             HandReply::GivenBack => {
                 self.lock_state().forget_hand(&item_id);
                 self.hand_followers(session_id, original);
@@ -803,7 +849,7 @@ impl ChainJob {
         };
         let transfer = match reply {
             HandReply::Taken(id) => Some(*id),
-            HandReply::GivenBack | HandReply::Refused(_) => None,
+            HandReply::GivenBack | HandReply::OpeningUnanswered | HandReply::Refused(_) => None,
         };
         Some((*item_id, *expected, transfer))
     }

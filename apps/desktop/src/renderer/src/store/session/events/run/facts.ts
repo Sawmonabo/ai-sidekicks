@@ -3,7 +3,7 @@
 // arrive three ways, each folded here: a window's reply serves them folded from the whole log, a
 // read's record of a live run seeds them at the log position it was read at, and every admitted
 // event of the run folds onto them. Whichever holds through the later position keeps the state;
-// the actor and the account, which never change once named, are kept from either.
+// the actor, account and native helper handle never change once named and are kept from either.
 
 import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import { transcriptOwnRunIdOf } from "@ai-sidekicks/contracts/transcript/run-attribution";
@@ -114,14 +114,20 @@ function newerRunFacts(
   const newer = isIncomingNewer ? incoming : held;
   const older = isIncomingNewer ? held : incoming;
   const actor = newer.actor ?? older.actor;
+  const providerChildHandle = newer.providerChildHandle ?? older.providerChildHandle;
   const admittedProviderAccountId =
     newer.admittedProviderAccountId ?? older.admittedProviderAccountId;
-  if (actor === newer.actor && admittedProviderAccountId === newer.admittedProviderAccountId) {
+  if (
+    actor === newer.actor &&
+    providerChildHandle === newer.providerChildHandle &&
+    admittedProviderAccountId === newer.admittedProviderAccountId
+  ) {
     return newer;
   }
   return {
     ...newer,
     ...(actor === undefined ? {} : { actor }),
+    ...(providerChildHandle === undefined ? {} : { providerChildHandle }),
     ...(admittedProviderAccountId === undefined ? {} : { admittedProviderAccountId }),
   };
 }

@@ -40,7 +40,7 @@ use crate::attachments::resolve_codex_turn_message;
 use crate::delivery::frames::CodexFrameEffects;
 use crate::hooks::pause::{CodexHookPause, CodexRunPauses};
 use crate::hooks::server::CodexHookEvent;
-use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
+use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest, CodexSteerTarget};
 use crate::run::control::record::{CodexContinuePlace, CodexRunControlCall};
 use crate::run::faster_model_retry::CodexFasterModelRetries;
 use crate::run::routes::CodexRunRoutes;
@@ -140,8 +140,13 @@ impl CodexRunControl {
         request: CodexSteerRunRequest,
     ) -> Result<CodexSteerAcknowledgment, DriverError> {
         let run_id = request.run_id;
-        let Some(session_id) = self.dependencies.run_routes.session_id_for(run_id) else {
-            return Err(SteerTurnEndedError { run_id }.into());
+        let session_id = match &request.target {
+            Some(CodexSteerTarget::Helper { route, .. }) => route.session_id,
+            Some(CodexSteerTarget::Turn(_) | CodexSteerTarget::Caller(_)) | None => self
+                .dependencies
+                .run_routes
+                .session_id_for(run_id)
+                .ok_or(SteerTurnEndedError { run_id })?,
         };
         let inbound = self.dependencies.slots.require_live(session_id)?;
         let input = self.compose_steer_input(
@@ -243,7 +248,14 @@ impl CodexRunControl {
             CodexContinuePlace::SteerInto { turn_id, params } => {
                 let run_id = params.run_id;
                 let steered = !params.messages.is_empty();
-                self.steer_waiting(&inbound, &turn_id, params).await?;
+                self.steer_waiting(
+                    &inbound,
+                    CodexSteerTarget::Turn(turn_id.clone()),
+                    session_id,
+                    run_id,
+                    params.messages,
+                )
+                .await?;
                 return call_codex_session(&inbound, |reply| {
                     CodexSessionCall::RunControl(CodexRunControlCall::ReleasePause {
                         run_id,
@@ -390,21 +402,21 @@ impl CodexRunControl {
     }
 
     // Steers a run's waiting messages and their files, in send order, into its running turn.
-    async fn steer_waiting(
+    pub(super) async fn steer_waiting(
         &self,
         inbound: &CodexSessionInboundSender,
-        turn_id: &str,
-        params: ResumeRunParams,
+        target: CodexSteerTarget,
+        session_id: SessionId,
+        run_id: RunId,
+        messages: Vec<WaitingMessage>,
     ) -> Result<(), DriverError> {
-        for message in params.messages {
+        for message in messages {
             let message_id = message.id;
-            let input = self.compose_steer_input(params.session_id, message);
-            steer_codex_run(
+            let input = self.compose_steer_input(session_id, message);
+            let ack = steer_codex_run(
                 inbound,
-                params.run_id,
-                Some(crate::intervention::CodexSteerTarget::Turn(
-                    turn_id.to_owned(),
-                )),
+                run_id,
+                Some(target.clone()),
                 message_id,
                 CodexSteerContent::Message,
                 input,
@@ -412,7 +424,17 @@ impl CodexRunControl {
             .await?;
             self.dependencies
                 .run_start
-                .keep_routed_steer(params.session_id, message_id);
+                .keep_routed_steer(session_id, message_id);
+            if matches!(target, CodexSteerTarget::Helper { .. })
+                && ack.acknowledged_turn_id.as_ref() != Some(&ack.targeted_turn_id)
+            {
+                return Err(
+                    crate::session::establishment::continuation::receipt::unconfirmed(
+                        crate::app_server_protocol::TURN_STEER_METHOD,
+                    )
+                    .into(),
+                );
+            }
         }
         Ok(())
     }

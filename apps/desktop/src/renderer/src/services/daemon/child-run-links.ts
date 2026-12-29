@@ -141,6 +141,7 @@ const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   "session.exchange.ended",
   "usage.tokenCount.recorded",
   "usage.cost.updated",
+  "agent.subagent.progress",
   "agent.subagent.backgrounded",
   "agent.subagent.foregrounded",
   "agent.run.rejected",

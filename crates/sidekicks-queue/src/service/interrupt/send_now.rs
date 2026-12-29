@@ -167,7 +167,7 @@ impl RunQueue {
             .await
     }
 
-    // A forwarded helper has its own positions even when the lead will deliver it.
+    // Queue positions belong to one conversation.
     async fn send_now_queue(
         &self,
         run_id: RunId,

@@ -583,6 +583,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentToolCallCompleted(_)
         | SessionEvent::AgentToolCallFailed(_)
         | SessionEvent::AgentSubagentStarted(_)
+        | SessionEvent::AgentSubagentProgress(_)
         | SessionEvent::AgentSubagentCompleted(_)
         | SessionEvent::AgentSubagentStopped(_)
         | SessionEvent::AgentSubagentBackgrounded(_)

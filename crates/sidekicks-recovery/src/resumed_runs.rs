@@ -232,7 +232,9 @@ impl ResumedRunsFinalize {
         let Some(messages) = WaitingMessages::of(&held, live, &waiting) else {
             return Ok((answered, None));
         };
-        let receipts = messages.read(driver, Some(delivery)).await;
+        let receipts = messages
+            .read(&self.deps.decisions.reads, driver, Some(delivery))
+            .await;
         delivery
             .admit_taken_after_restart(run_id, &receipts.taken)
             .await?;

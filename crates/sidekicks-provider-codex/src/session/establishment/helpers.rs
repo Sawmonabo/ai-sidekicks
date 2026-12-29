@@ -7,6 +7,9 @@
 //! ends as the daemon's. A later native message can also identify a cold helper
 //! Codex itself reloaded. Its first new turn goes through normal admission.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -20,15 +23,19 @@ use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::run::routes::{CodexHelperRoute, CodexRunRoutes};
+use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
-use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
+use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask, call_codex_session};
+use crate::session::controls::IdleConversation;
 use crate::session::errors::CodexError;
 use crate::session::establishment::adoption::registration::Reservation;
+use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::history::read_codex_newest_turn;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
+use crate::session::inbound::{CodexHelperReopen, CodexSessionCall};
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{
-    read_codex_multi_agent_version, read_thread_reading, request_thread_reading,
+    CodexThreadStatus, read_codex_multi_agent_version, read_thread_reading, request_thread_reading,
 };
 use crate::tools::CodexToolAccess;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
@@ -102,6 +109,7 @@ pub(crate) fn bind_codex_helper_run(
         run_routes.bind_helper_run(
             bound.child_run_id,
             CodexHelperRoute {
+                multi_agent_version: child.multi_agent_version,
                 mcp_generation: child.mcp_generation.clone(),
                 approval_policy: record.approval_policy(),
                 session_id: record.session_id,
@@ -218,11 +226,71 @@ pub(crate) async fn restore_reattached_codex_helper(
         .await
 }
 
+impl IdleConversation {
+    /// Verify native ancestry on this dial before restoring a resting helper's
+    /// subscription. Reject a cycle, another root or a thread without direct input.
+    pub(crate) async fn reopen_helper(&self, service: &CodexService) -> Result<(), CodexError> {
+        let detail = "This Sidekick does not belong to the open conversation.";
+        let changed = || CodexError::Transport {
+            detail: detail.to_owned(),
+            cause: None,
+        };
+        let call = CodexCall::new(service, &self.provider_account_id, &self.connection)?;
+        self.hook_admission.verify(service)?;
+        let payer = call.hold()?;
+        let mut seen = HashSet::new();
+        let mut parent = None;
+        let mut current = self.thread_id.clone();
+        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
+            while current != self.root_thread_id {
+                if !seen.insert(current.clone()) {
+                    return Err(changed());
+                }
+                let next =
+                    request_thread_reading(&self.connection, &current, CODEX_REQUEST_TIMEOUT)
+                        .await?
+                        .filter(|thread| {
+                            thread.id.as_ref() == Some(&current)
+                                && (current != self.thread_id
+                                    || (thread.can_accept_direct_input
+                                        && thread.status != Some(CodexThreadStatus::Active)
+                                        && thread.multi_agent_version
+                                            == CodexMultiAgentVersion::V1))
+                        })
+                        .and_then(|thread| thread.spawned_by)
+                        .ok_or_else(changed)?;
+                if current == self.thread_id {
+                    parent = Some(next.clone());
+                }
+                current = next;
+            }
+            Ok::<_, CodexError>(())
+        })
+        .await
+        .map_err(|error| CodexError::transport_failure(detail, error))??;
+        call.check()?;
+        drop(payer);
+        let parent = parent.ok_or_else(changed)?;
+        call_codex_session(&self.inbound, |reply| CodexSessionCall::ReopenThread {
+            thread_id: self.thread_id.clone(),
+            source: CodexHelperReopen::Direct {
+                parent,
+                root: self.root_thread_id.clone(),
+                account: self.provider_account_id.clone(),
+                connection: Arc::clone(&self.connection),
+            },
+            reply,
+        })
+        .await??;
+        Ok(())
+    }
+}
+
 impl CodexSessionRouting {
-    /// A direct approval may be the first use of a helper after a daemon restart.
+    /// Direct input may be the first use of a helper after a daemon restart.
     /// Restore only its idle route and meter. The child admission still checks
     /// the exact owner, run, payer, role and conversation before sending.
-    pub(in crate::session) async fn restore_approved_helper(
+    pub(in crate::session) async fn restore_direct_helper(
         &mut self,
         record: &mut CodexSessionRecord,
         dependencies: &CodexSessionCallDependencies,

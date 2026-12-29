@@ -77,7 +77,7 @@ pub trait AgentRunDriver {
     ) -> BoxFuture<'_, bool>;
 
     /// Whether this driver can restore an absent independent conversation
-    /// solely to deliver a native helper's approval.
+    /// solely to deliver a native helper’s own input or approval.
     fn needs_helper_resume(&self, _agent_id: AgentId) -> bool {
         false
     }

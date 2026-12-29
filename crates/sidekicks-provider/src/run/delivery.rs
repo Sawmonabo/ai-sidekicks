@@ -38,7 +38,9 @@ use sidekicks_contracts::run::provider_choice::{
 };
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::run::subagent::{SubagentId, SubagentLifecyclePayload};
+use sidekicks_contracts::run::subagent::{
+    SubagentId, SubagentLifecyclePayload, SubagentProgressPayload,
+};
 use sidekicks_contracts::session::controls::events::{
     ApprovalReviewerFlaggedPayload, RunSafetyBufferingUpdatedPayload,
     SessionAddedFoldersChangedPayload, SessionNoticePostedPayload,
@@ -69,13 +71,22 @@ pub struct DeliveryOperation<'key> {
     pub is_opening: bool,
 }
 
-/// A person's one-use override, awaiting admission on its original native thread.
-/// The receiving epoch supplies the provider and the actual runtime binding.
+/// What authorizes input without a live parent on a native helper.
+#[derive(Clone, Copy, Debug)]
+pub enum DirectHelperSource {
+    /// A one-use override belongs to the run whose action was blocked.
+    Approval(RunId),
+    /// A person's queued message may continue only the most recent run.
+    Message(RunId),
+}
+
+/// A direct start on the original native thread. The receiving epoch
+/// supplies the provider and the actual runtime binding.
 #[derive(Debug)]
-pub struct HelperApproval {
-    /// Run whose own action the person approved.
-    pub denied_run: RunId,
-    /// The session whose actor will deliver both requests.
+pub struct DirectHelperInput {
+    /// The authority and run to verify against this recipient.
+    pub source: DirectHelperSource,
+    /// The session whose actor will deliver this input.
     pub session_id: SessionId,
     /// The independently bound agent or lead holding this conversation.
     pub agent_id: AgentId,
@@ -171,8 +182,8 @@ pub enum InboundDelivery<'key> {
         parent_run_id: RunId,
         /// The subagent, as its provider names it.
         subagent: ChildRunSubagent,
-        /// Present only before a direct retry on an idle native helper.
-        approval: Option<Box<HelperApproval>>,
+        /// Present only for direct input from a person to a resting native helper.
+        direct: Option<Box<DirectHelperInput>>,
     },
     /// The provider's call that started the child run `child_run_id` reached the daemon after the
     /// run did; the run moves under `parent_run_id`.
@@ -420,6 +431,8 @@ late_appendable_rows! {
     AgentToolCallFailed(ToolCallFailedPayload) => SessionEvent::AgentToolCallFailed,
     /// `agent.subagent.started`.
     AgentSubagentStarted(SubagentLifecyclePayload) => SessionEvent::AgentSubagentStarted,
+    /// `agent.subagent.progress`.
+    AgentSubagentProgress(SubagentProgressPayload) => SessionEvent::AgentSubagentProgress,
     /// `agent.subagent.completed`.
     AgentSubagentCompleted(SubagentLifecyclePayload) => SessionEvent::AgentSubagentCompleted,
     /// `agent.subagent.backgrounded`.

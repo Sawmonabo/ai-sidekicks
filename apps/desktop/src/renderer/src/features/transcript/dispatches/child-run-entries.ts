@@ -13,6 +13,13 @@ import { projectedPayload } from "#renderer/store/session/events/wire-payload.js
 import { PublishedKeyedList } from "../window/published-keyed-list.js";
 import { SubagentAnchorIndex } from "./subagent-anchors.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
+import { providerChildHandleOf } from "@ai-sidekicks/contracts/transcript/run-facts";
+
+/** A native helper keeps this handle when the provider opens a later run for it. */
+export function queuedHelperHandle(row: ProjectedTranscriptRow): string | undefined {
+  if (row.kind !== "run" || row.type !== "agent.run.queued") return undefined;
+  return providerChildHandleOf(row.payload);
+}
 
 /**
  * The wire types that mean work changed hands: a child run taking a piece of it. Typed as the
@@ -20,6 +27,7 @@ import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vo
  * row.
  */
 const HANDOFF_WIRE_TYPES: readonly SessionEventType[] = [
+  "agent.run.parentCorrected",
   "agent.subagent.started",
   "agent.subagent.completed",
 ];
@@ -81,7 +89,6 @@ export class ChildRunIndex {
 
   /** Fold one row in, after every row admitted before it. */
   public admit(row: ProjectedTranscriptRow): void {
-    this.#subagentAnchors.admit(row);
     this.#admitChildRunSummary(row);
     this.#admitHandoff(row);
   }
@@ -149,19 +156,17 @@ export class ChildRunIndex {
     this.#childRunEntryPositionByChildRunId.set(summary.runId, added);
   }
 
-  // A row qualifies on its `type` alone: one carrying handoff members under another type is not a
-  // handoff, since the projection decides the set. An `agent.subagent.started` and its
-  // `agent.subagent.completed` are one handoff observed twice; the anchor index picks the row it is
-  // drawn at, and a row naming no subagent draws its own entry.
+  // A verified launch can anchor the handoff even on a page without the start.
+  // For lifecycle events the anchor index pairs the start and end under one identity.
   #admitHandoff(row: ProjectedTranscriptRow): void {
     // `some` rather than `includes`: `type` is the free-form contract string, the table is the
     // narrowed union.
-    if (
-      HANDOFF_WIRE_TYPES.some((wireType) => wireType === row.type) &&
-      !this.#subagentAnchors.isAnchoredElsewhere(row.id)
-    ) {
-      this.#handoffEntries.push(handoffEntryOf(row));
+    if (row.dispatchChildRunId === undefined) {
+      if (!HANDOFF_WIRE_TYPES.some((wireType) => wireType === row.type)) return;
+      this.#subagentAnchors.admit(row);
+      if (this.#subagentAnchors.isAnchoredElsewhere(row.id)) return;
     }
+    this.#handoffEntries.push(handoffEntryOf(row));
   }
 }
 
@@ -181,9 +186,13 @@ function handoffEntryOf(row: ProjectedTranscriptRow): HandoffEntry {
 
 /**
  * The child run a handoff row opened, or `undefined`. The parsed summary wins over the free-form
- * payload member. Neither falls back to the row's own `runId`, which is the parent: that would
- * thread a handoff to the run group it already sits in.
+ * payload member. Only a parent correction names the child itself as the row's run.
  */
 function childRunIdOf(row: ProjectedTranscriptRow): string | undefined {
-  return row.childRunSummary?.runId ?? readWireString(projectedPayload(row)["childRunId"]);
+  if (row.type === "agent.run.parentCorrected" && row.kind === "run") return row.runId;
+  return (
+    row.childRunSummary?.runId ??
+    row.dispatchChildRunId ??
+    readWireString(projectedPayload(row)["childRunId"])
+  );
 }

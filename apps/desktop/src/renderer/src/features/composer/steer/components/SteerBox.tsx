@@ -7,8 +7,8 @@
 // running, so the box is ready for the next steer at once; a child's steers leave in press order
 // and none is refused here. What a sent steer says, waiting or not delivered, reads on its own row
 // in the child's flow, so the box keeps no record of it. A steer the service refuses outright never
-// reached the queue: its words come back after those of steers refused before it and ahead of
-// anything typed since, and the line under the box reads `Send failed · <cause>`.
+// reached the queue: new messages return to the draft, while a replacement keeps its own
+// editor and the identity of the queued row it was meant to replace.
 
 import { useCallback, useSyncExternalStore } from "react";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
@@ -26,8 +26,8 @@ import { blockedGoalCommand, goalCommand } from "../../command-list/goal.js";
 import { blockedSecondaryCommand } from "../../command-list/console/recognizer.js";
 import { instantOf } from "../../draft-line/send/delivery.js";
 import { leaveMessageEdit } from "../../draft-line/returned-words.js";
-import { STEER_FORMS, SteerForms } from "../forms.js";
-import { steerSendFailedRefusal } from "../refusals.js";
+import { steerFormsFor } from "../forms.js";
+import { steerSendFailedRefusal, unconfirmedSteer } from "../refusals.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
 import { COMPOSER_DRAFT_MAX_ROWS } from "../../bounds.js";
 import { steerDraftKey } from "../../draft-line/draft-key.js";
@@ -42,6 +42,8 @@ import "./SteerBox.css";
 
 /** The child the box steers, the dispatcher and where the box keeps its draft and pending sends. */
 export interface SteerBoxProps {
+  /** A draft can outlive the ability to send it. */
+  readonly canSteer: boolean;
   readonly bridge: PlatformBridge;
   readonly sessionStore: SessionStore;
   readonly clock: Clock;
@@ -65,7 +67,7 @@ export interface SteerBoxProps {
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock, provider } =
     props;
-  const { onSteerQueued, heldDraft, lineCaret, bridge } = props;
+  const { onSteerQueued, heldDraft, lineCaret, bridge, canSteer } = props;
   const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
   const matchesSend = useLocalKeybinding("composer.send");
   const label = agentName === null ? "Steer" : `Steer ${agentName}`;
@@ -74,14 +76,47 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const receiptReads = useReadScope(heldDraft, draftKey);
   const activeDraft = props.editor ?? draftStore;
   const input = useDraftInput(activeDraft, draftKey);
-  const forms = heldValues.valueOf(STEER_FORMS, () => new SteerForms());
+  const forms = steerFormsFor(heldValues);
   const localRefusal = useSyncExternalStore(forms.subscribe, () => forms.refusalOf(childHandle));
+  const returned = useSyncExternalStore(forms.subscribe, () => forms.nextEdit(childHandle));
+  const resumeEdit = async (button: HTMLButtonElement): Promise<void> => {
+    if (!returned || composerRequests.editSnapshot() !== undefined) return;
+    const { edit, pending } = returned;
+    if (pending) {
+      const entry = draftStore.read(draftKey);
+      const focus = button.ownerDocument.activeElement;
+      const round = receiptReads.openRound();
+      const { confirmed, refusal } = await readSendReceipts(bridge, [pending], {
+        signal: round.signal,
+      });
+      sentMessages.confirm(confirmed);
+      // A newer editor unmounts this button. A delayed reply can settle a receipt
+      // but must never replace a newer draft or move focus away from another field.
+      if (
+        !round.isCurrent ||
+        !button.isConnected ||
+        button.ownerDocument.activeElement !== focus ||
+        draftStore.read(draftKey) !== entry
+      )
+        return;
+      if (refusal) {
+        forms.refuse(childHandle, unconfirmedSteer(forms.refusalOf(childHandle)));
+        return;
+      }
+    }
+    if (composerRequests.editSnapshot() === undefined && forms.takeEdit(childHandle, edit)) {
+      composerRequests.publishEdit(edit);
+      input.fieldRef.current?.focus({ preventScroll: true });
+    }
+  };
 
   const onSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (!canSteer) return;
       const owner = event.currentTarget.ownerDocument;
       const current = composerRequests.editSnapshot();
+      if (current !== editing) return;
       const awaiting = current === undefined ? heldDraft.unanswered : [];
       if (awaiting.length > 0) {
         const entry = activeDraft.read(draftKey);
@@ -94,7 +129,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           activeDraft.read(draftKey) === entry && composerRequests.editSnapshot() === current;
         sentMessages.confirm(confirmed);
         if (refusal) {
-          forms.refuse(childHandle, refusal);
+          forms.refuse(childHandle, unconfirmedSteer(forms.refusalOf(childHandle)));
           return;
         }
         if (!unchanged) return;
@@ -107,10 +142,13 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
         return;
       }
       const retry =
-        current === undefined ? heldDraft.unansweredRetry(sessionId, childHandle) : undefined;
+        current === undefined
+          ? heldDraft.unansweredRetry(sessionId, childHandle)
+          : forms.retryOf(current, content);
       const prior = retry && "childHandle" in retry.request ? retry.request : undefined;
       const clientIdempotencyKey = prior?.clientIdempotencyKey ?? crypto.randomUUID();
       const edit = current?.queueItemId === undefined ? undefined : current;
+      const setAside = edit === undefined ? undefined : draftStore.read(draftKey);
       const replacesQueueItemId = edit?.queueItemId ?? prior?.replacesQueueItemId;
       // The original steer stays a message even if its slash word now names a command.
       if (!prior) {
@@ -149,10 +187,10 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
         replacesQueueItemId === undefined
           ? undefined
           : sentMessages.edit(key, content, sentAt, replacesQueueItemId, clientIdempotencyKey);
-      activeDraft.clear(draftKey);
       if (edit !== undefined) {
-        composerRequests.publishEdit(undefined);
+        composerRequests.suspendQueueEdit(edit);
       } else {
+        activeDraft.clear(draftKey);
         heldDraft.clearSent({});
         if (!command && !undoEdit) sentMessages.press({ key, content, sentAt });
       }
@@ -182,6 +220,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             },
           );
           if (outcome.kind !== "queued") return false;
+          edit?.finish(false);
           sentMessages.settle(key, outcome.response.queueItemId, clientIdempotencyKey);
           return outcome.response.state === "queued" || outcome.response.state === "admitted";
         })
@@ -195,11 +234,24 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           const pending =
             sending && unanswered
               ? sentMessages.awaitConfirmation(sending, key, () => {
+                  if (edit && forms.takeEdit(childHandle, edit)) edit.finish(false);
                   if (forms.refusalOf(childHandle) === refusal) forms.press(childHandle);
                 })
               : undefined;
           if (!pending) sentMessages.forgetPress(clientIdempotencyKey);
           forms.refuse(childHandle, refusal);
+          if (edit !== undefined) {
+            // The original item still owns its queue position. Never turn its edit into
+            // a new message, or take the field back from a later draft or edit.
+            if (
+              !pending &&
+              draftStore.read(draftKey) === setAside &&
+              composerRequests.editSnapshot() === undefined
+            )
+              composerRequests.publishEdit(edit);
+            else forms.keepEdit(childHandle, { edit, pending });
+            return false;
+          }
           void heldDraft.restoreMessage({
             words: content,
             ...(caret ? { caret } : {}),
@@ -213,10 +265,13 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
     },
     [
       clock,
+      canSteer,
       bridge,
       agent,
       provider,
       activeDraft,
+      draftStore,
+      editing,
       heldDraft,
       receiptReads,
       lineCaret,
@@ -236,6 +291,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
     <form className="meridian-run-composer" onSubmit={(event) => void onSubmit(event)}>
       <div className="meridian-run-composer__row">
         <TextBox
+          data-child-steer=""
           data-dismiss-full-width=""
           className="meridian-run-composer__body meridian-form__input"
           fieldClassName="meridian-form__text-area"
@@ -253,7 +309,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
               event.stopPropagation();
             } else if (matchesSend(event.nativeEvent)) {
               event.preventDefault();
-              if (!event.repeat) event.currentTarget.form?.requestSubmit();
+              if (canSteer && !event.repeat) event.currentTarget.form?.requestSubmit();
             }
           }}
           // The child's own composer, so it grows as the composer's line does.
@@ -265,11 +321,28 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
             Cancel edit
           </button>
         )}
-        <SendIconButton type="submit" size="compact" isEmpty={input.value.trim().length === 0} />
+        {canSteer ? (
+          <SendIconButton type="submit" size="compact" isEmpty={input.value.trim().length === 0} />
+        ) : null}
       </div>
-      {localRefusal === undefined ? null : (
+      {returned && !editing ? (
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          onClick={(event) => void resumeEdit(event.currentTarget)}
+        >
+          Resume edit
+        </button>
+      ) : null}
+      {localRefusal !== undefined ? (
         <InlineRefusal {...localRefusal} attempt={localRefusal} />
-      )}
+      ) : !canSteer ? (
+        <InlineRefusal
+          code="steer-unavailable"
+          detail="This Sidekick can’t receive messages right now"
+          isQuiet
+        />
+      ) : null}
     </form>
   );
 }

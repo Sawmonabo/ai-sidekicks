@@ -298,6 +298,7 @@ pub(crate) async fn opening_received(
         .find_taken_messages(FindTakenMessagesParams {
             session_id,
             run_id: Some(run_id),
+            helper: None,
             message_ids: vec![id],
         })
         .await?;

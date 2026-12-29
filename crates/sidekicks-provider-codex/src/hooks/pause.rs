@@ -1,5 +1,5 @@
 //! Each paused turn holds its own pre-tool calls. A lead takes instructions through turn/steer.
-//! Helpers take them in a denial of the held call, or through their next post-tool hook.
+//! Only helpers without direct input take words in a denial or their next post-tool hook.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -77,6 +77,15 @@ impl HeldCall {
     fn is_closed(&self) -> bool {
         self.token.is_cancelled() || self.reply.is_closed()
     }
+}
+
+/// A direct steer has already sent the person's words to Codex. Its
+/// held calls still need a denial, without repeating the message.
+pub(crate) enum HelperResume {
+    /// The exact native turn acknowledged the steer.
+    Steered,
+    /// Continue with any messages waiting for a tool hook.
+    Hook(Vec<HelperMessage>, SteerRank),
 }
 
 enum HeldAnswer {
@@ -201,8 +210,7 @@ impl CodexRunPauses {
         &self,
         thread_id: &str,
         run: &CodexHookPause,
-        messages: Vec<HelperMessage>,
-        rank: SteerRank,
+        input: HelperResume,
     ) -> Result<CodexEndedPause, SteerTurnEndedError> {
         let mut state = self.lock();
         // Retirement removes the route before clearing the hold. Check it under the same lock
@@ -228,8 +236,11 @@ impl CodexRunPauses {
         {
             state.words.remove(&owner);
         }
-        let has_words = !messages.is_empty();
-        if has_words {
+        let has_words = matches!(&input, HelperResume::Hook(messages, _) if !messages.is_empty());
+        let steered = matches!(input, HelperResume::Steered);
+        if let HelperResume::Hook(messages, rank) = input
+            && has_words
+        {
             let waiting = state
                 .words
                 .entry(owner.clone())
@@ -261,6 +272,7 @@ impl CodexRunPauses {
                     reason: reason.clone(),
                     receipt: Arc::clone(receipt),
                 },
+                None if steered => HeldAnswer::Interrupt,
                 None => HeldAnswer::Release,
             };
             had_lost_hold |= call.is_closed() || call.reply.send(answer).is_err();
@@ -695,7 +707,11 @@ pub(super) mod tests {
 
         assert!(
             pauses
-                .resume(LEAD, &pause(), Vec::new(), super::SteerRank::NextStep)
+                .resume(
+                    LEAD,
+                    &pause(),
+                    super::HelperResume::Hook(Vec::new(), super::SteerRank::NextStep)
+                )
                 .expect("the lead is live")
                 .had_taken_effect
         );

@@ -405,19 +405,19 @@ pub(in crate::session) async fn prepare_helper_resume(
     config: &mut Option<Map<String, Value>>,
 ) -> Result<bool, CodexError> {
     let guard = proxy.and_then(|proxy| lock(&proxy.helper_search).clone());
-    let approved_direct = matches!(target, ReopenTarget::ApprovedHelper(_));
-    if approved_direct && guard.is_none() {
+    let direct = matches!(target, ReopenTarget::DirectHelper(_));
+    if direct && guard.is_none() {
         return Ok(true);
     }
     let helper = read_helper(connection, thread_id).await?;
-    if approved_direct && !helper.can_accept_direct_input {
+    if direct && !helper.can_accept_direct_input {
         return Err(unavailable());
     }
     let role = match target {
         ReopenTarget::Registered(role) | ReopenTarget::RestoreHelper(role) => {
             RecordedRole::Known(role)
         }
-        ReopenTarget::ApprovedHelper(lookup) => RecordedRole::Lookup(session, lookup),
+        ReopenTarget::DirectHelper(lookup) => RecordedRole::Lookup(session, lookup),
     };
     if let Some(guard) = guard
         && guard.restricted(&helper, role).await?

@@ -14,7 +14,7 @@ use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNotic
 use sidekicks_contracts::turn::{ProviderTurnId, TurnUsageUpdate};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::driver::ports::{DriverPorts, MessageDispatch, MessageReceipt};
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
@@ -125,6 +125,19 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         for taken in dispatch.taken_messages {
+            if let Some(run_id) = taken.helper {
+                if let Some(listener) = intake.ports.message_taken.port() {
+                    listener.message_receipt(
+                        session_id,
+                        MessageDispatch {
+                            item_id: taken.message_id,
+                            provider_id: taken.message_id,
+                        },
+                        MessageReceipt::Taken(run_id),
+                    );
+                }
+                continue;
+            }
             if let Some(opening) = record.delivery.turn_opening_by_turn_id.get(&taken.turn_id)
                 && opening.opening == Some(taken.message_id)
             {

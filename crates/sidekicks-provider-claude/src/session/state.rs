@@ -50,7 +50,7 @@ use crate::session::process::ClaudeStreamFrame;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::declarations::{
-    ClaudeHandshakeDeclaration, ClaudeInitializeDeclaration,
+    ClaudeHandshakeDeclaration, ClaudeHelperCounts, ClaudeInitializeDeclaration,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::ClaudeUltracodeReading;
@@ -115,6 +115,8 @@ pub(crate) struct ClaudeSessionRoutingBand {
 pub(crate) struct ClaudeHelperTask {
     /// The newest run reported on any frame of this helper.
     pub(crate) latest: ClaudeTaskRun,
+    /// Native background evidence, independent of when delivery publishes a move.
+    pub(crate) background: Option<ClaudeTaskRun>,
     /// The last accepted start, retained after its end to recognize replays and resumes.
     pub(crate) registered: Option<ClaudeRegisteredHelper>,
 }
@@ -125,6 +127,12 @@ pub(crate) struct ClaudeRegisteredHelper {
     pub(crate) backgrounded: Arc<OnceLock<()>>,
     /// The first launching call, when known.
     pub(crate) original_parent: Option<String>,
+    /// A resumed task can name a different call on its own events.
+    pub(crate) current_call: Option<String>,
+    /// A prior invocation makes an unnumbered report without a fresh call ambiguous.
+    pub(crate) resumed: bool,
+    /// Last native totals on this invocation, even after its foreground call answered.
+    pub(crate) counts: Option<ClaudeHelperCounts>,
     /// The thread that can answer this start's foreground call, even if it registered later.
     pub(crate) launcher: String,
     /// The run of this start.

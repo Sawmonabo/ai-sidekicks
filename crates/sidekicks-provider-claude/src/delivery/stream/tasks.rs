@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::event::envelope::EventOccurredAt;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::run::subagent::{SubagentId, SubagentProgressPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::tool_call_status::{TOOL_CALL_STATUS_MAX_LEN, ToolCallStatusKey};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -19,10 +19,12 @@ use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPa
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 use sidekicks_provider::port::tool_traces::is_recording_tool_traces;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
+use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, report_engine_failure};
+use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::commands::{
     CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeCommandFact, ClaudeTaskFrame, ClaudeTaskOwner,
@@ -38,7 +40,7 @@ use crate::frame_routing::ClaudeMeteredReading;
 use crate::pricing::{price_claude_rows, record_for_price};
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::errors::record_unheard_claude_failure;
-use crate::session::transport::declarations::ClaudeModelCost;
+use crate::session::transport::declarations::{ClaudeHelperCounts, ClaudeModelCost};
 
 mod cut_settle;
 mod exit_settle;
@@ -66,6 +68,42 @@ fn status_key(run_id: RunId, tool_use_id: &str, task_id: &str) -> Option<ToolCal
 }
 
 impl ClaudeDeliveryStream {
+    /// Append a display snapshot under its launcher's run. Task totals never enter metering.
+    pub(super) async fn helper_progress(
+        &self,
+        session: &ClaudeSessionStream,
+        helper: String,
+        counts: ClaudeHelperCounts,
+        wire: &str,
+    ) {
+        self.flush_parked_start(session, &helper).await;
+        let Some((child_run_id, carrier)) = session.lock().helper_resumes.progress_target(&helper)
+        else {
+            return;
+        };
+        let Ok(subagent_id) = SubagentId::new(helper) else {
+            return;
+        };
+        let payload = SubagentProgressPayload {
+            session_id: session.session_id,
+            run_id: carrier.run_id,
+            child_run_id,
+            subagent_id,
+            provider: DESCRIPTOR.provider_id(),
+            tokens: counts.tokens,
+            tool_count: counts.tools,
+            source_epoch: None,
+            source_position: None,
+        };
+        self.send_row(
+            session,
+            &carrier,
+            LateAppendableRow::AgentSubagentProgress(payload),
+            wire,
+        )
+        .await;
+    }
+
     /// Takes one task frame of `kind`, `frame_kind` on the wire, read once off `text`: a helper's
     /// end moves its child run, the frame's command or tool-server task is read on the run that
     /// started it, the helper's child run where a helper started it and `lead` otherwise, a held

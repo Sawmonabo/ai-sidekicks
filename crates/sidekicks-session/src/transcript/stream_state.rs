@@ -416,9 +416,12 @@ impl TranscriptStreamState {
             if let Some(tally) = tally.as_mut().filter(|_| is_own_event) {
                 tally.total += 1;
                 tally.readable += 1;
-                tally.state = RunStateReader::new(reader)
-                    .read_run_parentage(&run_id)?
-                    .map_or(tally.state, |run| run.state);
+                if let Some(run) = RunStateReader::new(reader).read_run_parentage(&run_id)? {
+                    tally.state = run.state;
+                    if let Some(parent) = run.parent_run_id.filter(|parent| *parent != run_id) {
+                        tally.parent_run_id = parent;
+                    }
+                }
                 if tally.state != RunState::Failed {
                     tally.failure_cause = None;
                     tally.is_cause_read = false;

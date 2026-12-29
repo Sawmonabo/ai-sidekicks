@@ -90,6 +90,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentToolCallCompleted
         | SessionEventType::AgentToolCallFailed
         | SessionEventType::AgentSubagentStarted
+        | SessionEventType::AgentSubagentProgress
         | SessionEventType::AgentSubagentCompleted
         | SessionEventType::AgentSubagentStopped
         | SessionEventType::AgentSubagentBackgrounded

@@ -10,7 +10,6 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::cost::AgentSpend;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::instant;
@@ -236,19 +235,13 @@ impl SessionLog {
         );
     }
 
-    fn read_before(
-        &self,
-        before_sequence: Option<i64>,
-        agent_spend: &[AgentSpend],
-    ) -> AgentChildRunLinkListResponse {
-        let read_bound = session_read_bound(|_| None, &self.session_id, before_sequence);
-        read_agent_tree(&self.connection, &self.session_id, read_bound, agent_spend)
-            .expect("the tree reads")
-    }
-
     /// The whole tree, every row of the log read.
     pub(crate) fn read(&self) -> AgentChildRunLinkListResponse {
-        self.read_before(None, &[])
+        let read_bound = session_read_bound(|_| None, &self.session_id, None);
+        let spend = crate::budget::spend::read_session_spend(&self.connection, &self.session_id)
+            .expect("the spend folds");
+        read_agent_tree(&self.connection, &self.session_id, read_bound, &spend)
+            .expect("the tree reads")
     }
 }
 

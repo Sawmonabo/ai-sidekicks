@@ -13,7 +13,6 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::{PickedLabels, QuestionId};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::WorkspaceId;
@@ -32,9 +31,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
-};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
@@ -135,7 +132,7 @@ static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
 static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now,
-      continue_at_version = NULL, payload = COALESCE(@followup, payload)
+      continue_at_version = NULL
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -324,23 +321,6 @@ impl QueueItemBody {
     }
 }
 
-/// Instructions to the agent that owns a native helper. The person's own words stay on
-/// the helper's queue and in its transcript.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HelperFollowup {
-    /// Only the provider that owns the native helper can receive this instruction.
-    pub provider: ProviderId,
-    /// The helper receiving the words.
-    pub child_handle: ChildHandle,
-    /// Its last run, whose transcript takes the message.
-    pub child_run_id: RunId,
-    /// Whether the helper belongs to the session lead's provider conversation.
-    pub through_lead: bool,
-    /// The instruction only the provider reads.
-    pub instruction: MessageText,
-}
-
 /// What a queued message carries: the words and what rides with them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -356,9 +336,6 @@ pub struct QueueMessageBody {
     /// The person's explicit choices, limited to this message and its own caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_picks: Vec<QueuedAgentPick>,
-    /// A native helper reached through the conversation that started it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub followup: Option<Box<HelperFollowup>>,
     /// Present on a task another agent opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_task: Option<Box<BridgeTask>>,
@@ -568,23 +545,10 @@ pub fn cancel_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> Writ
 }
 
 /// The statement that points a waiting item at the run it now goes to; refused once it has left.
-pub fn retarget_statement(
-    item: &QueueItemRecord,
-    run_id: &RunId,
-    now: &WireInstant,
-) -> WriteStatement {
-    let followup = item
-        .body
-        .as_message()
-        .and_then(|body| body.followup.as_ref())
-        .map(|_| {
-            serde_json::to_string(&item.body).expect("a body of typed members serializes to JSON")
-        });
-    let id = item.id;
+pub fn retarget_statement(id: &QueueItemId, run_id: &RunId, now: &WireInstant) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(RETARGET_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
-            nullable_text_binding("@followup", followup.as_deref()),
             text_binding("@id", id.text().as_str()),
             text_binding("@run_id", run_id.text().as_str()),
             text_binding("@now", now.as_str()),

@@ -32,7 +32,7 @@ pub(super) enum MessageSource {
 pub(super) enum SendRequest<'a> {
     /// The exact input the person accepted.
     Message(&'a AgentQueueItemCreateRequest, &'a DeviceId, MessageSource),
-    /// The original helper, including when its parent takes the follow-up.
+    /// A message bound to the addressed child.
     Steer(&'a AgentChildRunSteerRequest, &'a DeviceId, bool),
     /// A device opening a new helper run.
     Start(&'a AgentRunCreateRequest, &'a DeviceId),
@@ -129,16 +129,6 @@ impl SendKey {
         session: SessionId,
         child: bool,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
-        self.match_request(pool, session, Some(child)).await
-    }
-
-    // A steer can be routed through the parent lead or through a helper.
-    pub(super) async fn match_request(
-        &self,
-        pool: &DatabaseReadPool,
-        session: SessionId,
-        child: Option<bool>,
-    ) -> Result<Option<QueueItemRecord>, QueueError> {
         let key = self.clone();
         pool.read(ReadLength::Short, move |reader| {
             // A conflict can name only the caller's input, never the other request's item.
@@ -162,8 +152,7 @@ impl SendKey {
                 return Ok(None);
             };
             if digest.as_deref() != key.digest.as_ref().map(Sha256Hex::as_str)
-                || (key.digest.is_some()
-                    && child.is_some_and(|child| item.child_handle.is_some() != child))
+                || (key.digest.is_some() && item.child_handle.is_some() != child)
             {
                 return Err(mismatch().into());
             }
@@ -185,7 +174,7 @@ impl super::RunQueue {
             SendRequest::Steer(request, device, false),
         );
         Ok(key
-            .match_request(&self.pool, request.session_id, None)
+            .read_for(&self.pool, request.session_id, true)
             .await?
             .map(|item| item.id))
     }

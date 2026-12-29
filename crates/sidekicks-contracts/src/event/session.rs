@@ -79,7 +79,7 @@ use crate::run::queue::{
     AgentQueueItemNotDeliveredPayload, AgentQueueItemSupersededPayload, UserMessageSentPayload,
 };
 use crate::run::queued::AgentRunQueuedPayload;
-use crate::run::subagent::SubagentLifecyclePayload;
+use crate::run::subagent::{SubagentLifecyclePayload, SubagentProgressPayload};
 use crate::session::controls::events::{
     AgentRunStepLimitReachedPayload, AgentRunTokenLimitReachedPayload,
     ApprovalReviewerFlaggedPayload, SessionAddedFoldersChangedPayload, SessionNoticePostedPayload,
@@ -292,6 +292,8 @@ session_events! {
     /// Emitted when a provider's own subagent starts under a run.
     AgentSubagentStarted(#[garde(dive)] SubagentLifecyclePayload) = "agent.subagent.started"
         => required,
+    /// The provider reported cumulative progress for a helper.
+    AgentSubagentProgress(#[garde(dive)] SubagentProgressPayload) = "agent.subagent.progress" => required,
     /// Emitted when a provider's own subagent finishes, paired to its start.
     AgentSubagentCompleted(#[garde(dive)] SubagentLifecyclePayload) = "agent.subagent.completed"
         => required,

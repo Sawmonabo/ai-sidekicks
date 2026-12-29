@@ -16,7 +16,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::native_helpers::IdleHelperMessage;
+use sidekicks_provider::driver::native_helpers::{IdleHelperMessage, IdleHelperTarget};
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, RequestedEffort, SelectedModel, StartingLevel, UpdatePermissionLevelParams,
     UpdateSessionModeParams, conversation_key, permission_level_not_offered,
@@ -34,7 +34,8 @@ use crate::permission_level::{
     compose_codex_approvals_reviewer, compose_codex_level_settings,
 };
 use crate::service::hook_listing::HookAdmission;
-use crate::session::calls::{CodexSessionTask, call_codex_session};
+use crate::service::supervisor::running_turns::CodexTurnLease;
+use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::fork::config_change::CodexConfigForks;
@@ -98,8 +99,8 @@ pub(crate) struct IdleApproval {
 pub(crate) enum IdleHelperInput {
     /// The action to send only after the helper's own run passes admission.
     Approved(String, PendingApproval, Value),
-    /// A direct discussion with the helper that last ran on this thread.
-    Discussion(RunId, IdleHelperMessage),
+    /// A queued message from a person or a discussion participant.
+    Message(IdleHelperTarget, IdleHelperMessage, CodexTurnLease),
 }
 
 /// The session task, connection and exact turn observed when selecting a recipient.
@@ -124,21 +125,6 @@ pub(crate) struct IdleConversation {
     pub(crate) provider_account_id: ProviderAccountId,
     /// Only this connection can receive the follow-up.
     pub(crate) connection: Arc<CodexAppServerConnection>,
-}
-
-impl IdleConversation {
-    /// Use the same actor and carrier check for both direct inputs.
-    pub(crate) async fn start_helper(self, input: IdleHelperInput) -> Result<(), CodexError> {
-        let inbound = self.inbound.clone();
-        call_codex_session(&inbound, |reply| {
-            crate::session::inbound::CodexSessionCall::ContinueHelper {
-                target: Box::new(self),
-                input,
-                reply,
-            }
-        })
-        .await?
-    }
 }
 
 /// Apply only the defaults the next operation needs. Native reviews inherit

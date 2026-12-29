@@ -269,7 +269,6 @@ fn walk(
 // Retain the words and selected files without importing a runnable task or local settings.
 fn clean_message(message: &mut QueueMessageBody) {
     message.workspace_id = None;
-    message.followup = None;
     message.bridge_task = None;
     message.agent_message = None;
     message.skill_picks = None;

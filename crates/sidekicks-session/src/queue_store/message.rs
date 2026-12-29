@@ -15,7 +15,6 @@ impl QueueMessageBody {
             mentions: Vec::new(),
             file_mentions: Vec::new(),
             agent_picks: Vec::new(),
-            followup: None,
             bridge_task: None,
             agent_message: None,
             quota: None,
@@ -52,7 +51,7 @@ impl QueueMessageBody {
         }
     }
 
-    /// The words the provider takes, including a follow-up's routing instruction.
+    /// The person's words stay verbatim. An agent's message identifies its sender.
     pub fn provider_words(&self) -> MessageText {
         if let Some(route) = &self.agent_message {
             return MessageText::new(format!(
@@ -62,9 +61,6 @@ impl QueueMessageBody {
             ))
             .expect("a daemon handle and message are NUL-free");
         }
-        self.followup
-            .as_ref()
-            .map_or(&self.content, |followup| &followup.instruction)
-            .clone()
+        self.content.clone()
     }
 }

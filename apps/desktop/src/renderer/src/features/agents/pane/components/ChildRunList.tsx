@@ -10,17 +10,16 @@ import {
   childActivityWords,
   childClockEnd,
   childFailureWords,
+  childUsageWords,
 } from "#renderer/lib/child-run-words.js";
 import { WAITING_ON_YOU_WORDS } from "#renderer/lib/conversation-status.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import {
-  formatCompactCount,
   formatCount,
   formatDuration,
   formatElapsedClock,
-  formatUsdMicros,
   quantity,
 } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -229,9 +228,9 @@ function ChildRunRow(props: {
               <span className="meridian-child-runs__name">{head.agentName}</span>
             </HoverLabel>
           )}
-          {head.ask === null ? null : (
-            <HoverLabel text={head.ask} textRole="visible-text">
-              <span className="meridian-child-runs__task">{head.ask}</span>
+          {head.task === null ? null : (
+            <HoverLabel text={head.task} textRole="visible-text">
+              <span className="meridian-child-runs__task">{head.task}</span>
             </HoverLabel>
           )}
           <span className="meridian-child-runs__tuning">{tuning}</span>
@@ -274,9 +273,7 @@ function ChildRunRow(props: {
         <HelperMoveFailure child={link} />
         <span className="meridian-child-runs__foot">
           {[
-            `${formatCompactCount(head.toolCount, clockLocale)} ${head.toolCount === 1 ? "tool" : "tools"}`,
-            `${formatCompactCount(head.tokens, clockLocale)} ${head.tokens === 1 ? "token" : "tokens"}`,
-            formatUsdMicros(head.spendUsdMicros),
+            childUsageWords(head, clockLocale),
             durationOf(link, props.clockEnd, props.nowEpochMilliseconds, clockLocale),
           ].join(" · ")}
         </span>

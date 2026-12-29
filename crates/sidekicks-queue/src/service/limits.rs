@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::children::AgentChildRunSteerRequest;
 use sidekicks_contracts::run::control::{AgentRunControlResponse, AgentRunResumeRequest};
 use sidekicks_contracts::run::id::RunId;
@@ -583,8 +584,18 @@ impl RunQueue {
             client_idempotency_key: mint_client_key(),
             replaces_queue_item_id: None,
         };
-        self.steer_under_hold(hold, request, release.device.clone(), Some(release))
-            .await?;
+        let key = release.key.clone();
+        let result = self
+            .steer_under_hold(hold, request, release.device.clone(), Some(release))
+            .await;
+        // A release grants one continuation on this recipient. A provider
+        // without direct input must not keep retrying it in the background.
+        if matches!(&result, Err(QueueError::Refused(error))
+            if error.code == RefusalCode::AgentChildRunControlRefused)
+        {
+            self.writer.write(vec![forget_limit_release(&key)]).await?;
+        }
+        result?;
         Ok(())
     }
 }

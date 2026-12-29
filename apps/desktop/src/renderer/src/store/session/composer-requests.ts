@@ -315,6 +315,14 @@ export class ComposerRequests {
     return handlers !== undefined;
   }
 
+  /** Set the queue editor aside for a replacement press. A refusal can reopen
+   * the same buffer, even after the conversation remounts. */
+  public suspendQueueEdit(edit: DraftEdit): void {
+    if (edit !== this.#edit || edit.queueItemId === undefined) return;
+    this.#edit = undefined;
+    this.#changes.emit();
+  }
+
   /** Sends the waiting item now. Rejects with the refusal, or when no composer is mounted. */
   public async sendNow(queueItemId: string): Promise<void> {
     await this.#served().sendNow(queueItemId);

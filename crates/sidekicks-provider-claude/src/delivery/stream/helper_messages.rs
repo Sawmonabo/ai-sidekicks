@@ -1,5 +1,4 @@
-//! A helper's tool calls and answers belong on its child run. Its own words stay in the
-//! helper transcript and can still signal a goal ending.
+//! A helper's messages, tool calls and answers belong on its child run.
 
 use jiff::Timestamp;
 use sidekicks_provider::port::file_tool_write::settle_queue::open_file_tool_writes;
@@ -69,6 +68,9 @@ impl ClaudeDeliveryStream {
                         &observation.mcp_tool_calls,
                         Some(now),
                     );
+                    rows = readings
+                        .streamed_blocks
+                        .finish_helper(run.run_id, &message, rows);
                 } else {
                     calls.observe_unbound_calls(
                         &mut message,

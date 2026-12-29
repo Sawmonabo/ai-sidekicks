@@ -52,18 +52,14 @@ pub(crate) struct InterruptEndWrites {
 }
 
 impl QueueDelivery {
-    /// The public queue for this turn excludes messages sent by another agent. A
-    /// forwarded helper message never acquires the lead's place in that queue.
+    /// The public queue for this turn excludes messages sent by another agent.
     pub(crate) fn is_send_now_target(run_id: RunId, child: bool, item: &QueueItemRecord) -> bool {
         item.target_run_id == Some(run_id)
             && child == item.child_handle.is_some()
-            && (!child
-                || (item.person_message().is_some()
-                    && item.body.transcript_run_id(item.target_run_id) == Some(run_id)))
+            && (!child || item.person_message().is_some())
     }
 
-    /// Orders positions in one public queue only. Forwarded helper messages may wait for
-    /// the lead's run but keep their own positions and their original sender.
+    /// Orders positions only within the selected conversation’s public queue.
     pub(crate) fn send_now_waiting(
         &self,
         run_id: RunId,

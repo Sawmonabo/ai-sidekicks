@@ -151,9 +151,7 @@ pub struct RunQueueDeps {
     pub token_limits: Arc<PortRegistration<Arc<dyn RunTokenLimitReader>>>,
     /// Marks a run whose continue after an orphaned answer failed on the daemon's side as halted.
     pub halted_runs: Arc<dyn HaltedRunRecord>,
-    /// Binds a kept message's files to their stored copies, for the words a continued helper's
-    /// messages make in its lead's continue, reads what a message of files alone carries, and
-    /// reads the files of the messages a list or a reorder answers.
+    /// Resolve stored attachments on the lead's kept messages and in queue previews.
     pub attachments: Arc<dyn AttachmentResolver>,
     /// Holds a session's provider process up through a compaction.
     pub awake: Arc<dyn HoldSessionAwake>,
@@ -523,7 +521,6 @@ impl RunQueue {
                 destination: SendDestination::Prepared(Box::new(destination)),
                 run_config,
                 body: QueueMessageBody {
-                    followup: None,
                     bridge_task: None,
                     agent_message: None,
                     quota: None,

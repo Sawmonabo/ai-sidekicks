@@ -44,6 +44,12 @@ pub(crate) enum ClaudeControlRequest {
             skip_serializing_if = "Option::is_none"
         )]
         per_task_stop_affordance: Option<bool>,
+        /// Forward nested helper messages to the live session's transcript reader.
+        #[serde(
+            rename = "forwardSubagentText",
+            skip_serializing_if = "Option::is_none"
+        )]
+        forward_subagent_text: Option<bool>,
         /// The tool servers the daemon hosts in-process, answered through `mcp_message`; absent on
         /// a re-send.
         #[serde(rename = "sdkMcpServers", skip_serializing_if = "Option::is_none")]
@@ -708,6 +714,7 @@ impl ClaudeControlRequest {
             agents: None,
             supported_dialog_kinds: None,
             per_task_stop_affordance: None,
+            forward_subagent_text: None,
             sdk_mcp_servers: None,
             sdk_mcp_server_configs: None,
         }

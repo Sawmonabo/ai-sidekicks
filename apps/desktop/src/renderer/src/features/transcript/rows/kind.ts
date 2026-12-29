@@ -89,13 +89,15 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
  * Events with no card are left to the rest of the feed.
  */
 export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescriptor | undefined {
+  if (row.isChildBody) return undefined;
   if (row.type === USER_MESSAGE_EVENT_TYPE) {
     const message = projectedPayload(row)["planMessage"] as PlanMessage | undefined;
     if (message?.kind === "build") return undefined;
   }
   if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
     return DESCRIPTORS_BY_ROW_KIND.question;
-  if (row.hasSessionOpening || row.hasToolOpening) return undefined;
+  if (row.hasSessionOpening || row.hasToolOpening || row.dispatchChildRunId !== undefined)
+    return undefined;
   if (row.sessionTool !== undefined) return DESCRIPTORS_BY_ROW_KIND["tool-call"];
   if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
   const kind = ROW_KIND_BY_EVENT_TYPE.get(row.type);

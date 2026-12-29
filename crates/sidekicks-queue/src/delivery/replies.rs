@@ -15,13 +15,14 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::native_helpers::HelperHand;
+use sidekicks_provider::driver::message_handing::MessageHanding;
+use sidekicks_provider::driver::native_helpers::{HelperHand, IdleHelperReceipt};
 use sidekicks_provider::driver::ports::{
     MessageDispatch, MessageGivenBackListener, MessageReceipt, MessageRefusedListener,
     MessageTakenListener, PreparedMessage,
 };
 use sidekicks_provider::driver::run_control::{RunToolBoundary, SteerTurnEndedError};
-use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemReader};
+use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemReader, QueueItemRecord};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tracing::Instrument as _;
 
@@ -29,6 +30,46 @@ use super::chain::ChainJob;
 use super::run_end::failed_delivery;
 use super::state::{HandReply, HandRoute, PendingReceipt};
 use super::{DeliveryError, QueueDelivery};
+
+// The actor can disappear after the opening is claimed but before the
+// response crosses its channel. Losing the callback leaves delivery uncertain.
+struct OpeningHand {
+    delivery: QueueDelivery,
+    session: SessionId,
+    run: RunId,
+    item_id: QueueItemId,
+    number: u64,
+    receipt: MessageReceipt,
+}
+
+impl OpeningHand {
+    fn finish(mut self, receipt: MessageReceipt) {
+        self.receipt = receipt;
+    }
+}
+
+impl Drop for OpeningHand {
+    fn drop(&mut self) {
+        let reply = match self.receipt {
+            MessageReceipt::Taken(target) if target == self.run => HandReply::Taken(target),
+            MessageReceipt::Taken(_) | MessageReceipt::Unanswered { .. } => {
+                HandReply::OpeningUnanswered
+            }
+            MessageReceipt::Refused | MessageReceipt::Returned => HandReply::Refused(
+                failed_delivery(QueueItemDeliveryFailureCause::StartFailed, None),
+            ),
+        };
+        self.delivery.push(
+            self.session,
+            ChainJob::Reply {
+                item_id: self.item_id,
+                expected: Some(self.number),
+                reply,
+                provider_id: Some(self.item_id),
+            },
+        );
+    }
+}
 
 impl QueueDelivery {
     /// At the queue's final idle check, either a receipt already has a
@@ -47,6 +88,46 @@ impl QueueDelivery {
         self.lock_state()
             .hands()
             .any(|(_, hand)| hand.run_id == run_id && hand.awaits_receipt())
+    }
+
+    /// A direct opening is already inside the provider call. Track its one
+    /// receipt across interruptions and failed writes like a claimed hook.
+    pub(crate) fn claim_idle_opening(
+        &self,
+        item: &QueueItemRecord,
+        run: RunId,
+        handing: MessageHanding,
+    ) -> Option<IdleHelperReceipt> {
+        let item_id = item.id;
+        let session = item.session_id;
+        let number = {
+            let mut state = self.lock_state();
+            if state.receipts_closed || state.hand_of(&item_id).is_some() {
+                return None;
+            }
+            let number = state.mark_handed(
+                std::slice::from_ref(item),
+                run,
+                HandRoute::Driver(handing),
+                None,
+            );
+            state.dispatch_hand(item_id, number);
+            state.bind_dispatch(item_id, number, item_id);
+            state.claim_helper(item_id, number)?;
+            number
+        };
+        let hand = OpeningHand {
+            delivery: self.clone(),
+            session,
+            run,
+            item_id,
+            number,
+            receipt: MessageReceipt::Unanswered { priority: false },
+        };
+        Some(Box::new(move |answer| {
+            hand.finish(answer);
+            Box::pin(std::future::ready(Ok(())))
+        }))
     }
 
     /// Serialize a retry or cancellation with late admissions. A confirmed message
@@ -374,12 +455,18 @@ impl QueueDelivery {
             return;
         }
         let hand = state.hand_of(&item_id);
-        if hand.is_some_and(|hand| {
-            hand.session_id != session_id
-                || hand.provider_id != Some(provider_id)
-                || hand.is_confirmed()
-        }) {
-            return;
+        if let Some(hand) = hand {
+            if hand.session_id != session_id || hand.provider_id != Some(provider_id) {
+                return;
+            }
+            if hand.is_confirmed() {
+                let MessageReceipt::Taken(run) = outcome else {
+                    return;
+                };
+                if !hand.awaits_opening_echo(run, provider_id) {
+                    return;
+                }
+            }
         }
         let reply = match outcome {
             MessageReceipt::Unanswered { priority } => {
@@ -513,9 +600,10 @@ impl MessageTakenListener for QueueDelivery {
                     return matches!(end.has_changed(), Ok(false));
                 }
                 released = owner.upgrade().and_then(|shared| {
-                    QueueDelivery { shared }
-                        .lock_state()
-                        .claim_helper(item_id, number)
+                    let delivery = QueueDelivery { shared };
+                    let mut state = delivery.lock_state();
+                    state.claim_helper(item_id, number)?;
+                    Some(state.follow_hand_end(item_id))
                 });
                 released.is_some()
             }),
@@ -535,7 +623,11 @@ impl MessageTakenListener for QueueDelivery {
                     return;
                 };
                 let reply = match receipt {
-                    MessageReceipt::Taken(_) => HandReply::Taken(run_id),
+                    MessageReceipt::Taken(target) if target == run_id => HandReply::Taken(run_id),
+                    MessageReceipt::Taken(_) => HandReply::Refused(failed_delivery(
+                        QueueItemDeliveryFailureCause::NotReturned,
+                        None,
+                    )),
                     MessageReceipt::Returned => HandReply::GivenBack,
                     MessageReceipt::Refused => refused_hand(hand.route),
                     // The provider stores no hook id to check after a partial write.

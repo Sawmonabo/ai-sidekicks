@@ -6,7 +6,7 @@
 //! the daemon. A process apart from the session's own, such as a staged review's, has a channel of
 //! its own whose commands are rows under that process's one run.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
 use lru::LruCache;
@@ -20,7 +20,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::command::running_set::COMMAND_CALLS_KEPT;
-use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
+use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::running_command_publisher::{
     CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandPublisher,
@@ -105,8 +105,8 @@ pub(crate) struct ClaudeListedTask {
     task_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     tool_use_id: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    run_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<LenientElement<String>>,
     #[serde(default, deserialize_with = "read_lenient")]
     description: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -134,18 +134,31 @@ impl ClaudeListedTask {
 
     /// The numbered run, when the list identifies one.
     pub(crate) fn run_id(&self) -> Option<&str> {
-        filter_non_empty(self.run_id.as_deref())
+        filter_non_empty(self.run_id.as_ref()?.0.as_deref())
     }
 
-    /// A listed helper and its optional run. A list by itself establishes no new helper.
-    pub(crate) fn helper_run(&self) -> Option<(String, Option<String>)> {
-        if self.task_type.as_deref() != Some(CLAUDE_HELPER_TASK_TYPE) {
-            return None;
+    /// Only a complete, unambiguous membership list can establish that a helper left.
+    pub(crate) fn helper_runs(
+        tasks: &[LenientElement<Self>],
+    ) -> Option<HashMap<String, Option<String>>> {
+        let mut seen = HashSet::new();
+        let mut runs = HashMap::new();
+        for task in tasks {
+            let task = task.0.as_ref()?;
+            let id = filter_non_empty(task.task_id.as_deref())?;
+            let kind = filter_non_empty(task.task_type.as_deref())?;
+            if id.trim().is_empty()
+                || kind.trim().is_empty()
+                || !seen.insert(id)
+                || (task.run_id.is_some() && task.run_id().is_none_or(|run| run.trim().is_empty()))
+            {
+                return None;
+            }
+            if kind == CLAUDE_HELPER_TASK_TYPE {
+                runs.insert(id.to_owned(), task.run_id().map(str::to_owned));
+            }
         }
-        Some((
-            filter_non_empty(self.task_id.clone())?,
-            filter_non_empty(self.run_id.clone()),
-        ))
+        Some(runs)
     }
 
     fn is_ambient(&self) -> bool {

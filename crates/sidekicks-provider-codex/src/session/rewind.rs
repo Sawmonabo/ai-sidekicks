@@ -497,7 +497,7 @@ pub(crate) async fn revert_helper(
             &connection,
             id,
             crate::app_server_protocol::TurnItemsView::NotLoaded,
-            ReopenTarget::ApprovedHelper(dependencies.runs.run_routes.helper_tree()),
+            ReopenTarget::DirectHelper(dependencies.runs.run_routes.helper_tree()),
         ))
         .await?;
         if !request_thread_reading(&connection, id, CODEX_REQUEST_TIMEOUT)

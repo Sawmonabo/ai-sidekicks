@@ -56,6 +56,7 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::interventions::store::{InterruptedRequest, read_interrupted_requests};
 use sidekicks_session::interventions::unresolved::read_ended_runs_with_unresolved;
 use sidekicks_session::questions::service::{QuestionError, QuestionsService};
+use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::held_tool_calls::{
     SessionHoldingToolCalls, read_sessions_holding_tool_calls,
 };
@@ -92,11 +93,11 @@ mod receipt_sessions;
 mod session;
 
 /// The statements the pass's own reads run: the failed passes since the last that succeeded, and
-/// the nine every-session listings of what the restart left (the live runs, which the settle at
+/// the ten every-session listings of what the restart left (the live runs, which the settle at
 /// the person's stop of the service reads too, the pending retries, the ended runs with an open
 /// turn, with an unresolved intervention, with a pending ask and with an open choice, the held
-/// plans, pending recovery briefs and the sessions holding background calls).
-pub const STARTUP_RECOVERY_STATEMENT_CAPACITY: usize = 10;
+/// plans, pending recovery briefs, unconfirmed helper inputs and sessions holding background calls).
+pub const STARTUP_RECOVERY_STATEMENT_CAPACITY: usize = 11;
 
 // The failed passes since the last one that succeeded, read from the service's own session.
 static COUNT_FAILURES_SINCE_SUCCESS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -759,7 +760,8 @@ fn count_failures_since_success(reader: &Connection) -> rusqlite::Result<u64> {
     Ok(count.cast_unsigned())
 }
 
-// Every session any leftover read names, and of those the ones with a run live past its queue.
+// Every session a leftover read names and those needing a recovery hold for
+// live work, outstanding helper receipts or handovers.
 fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassListing> {
     let runs = RunStateReader::new(reader);
     let live_runs = runs.list_live_runs(None)?;
@@ -778,6 +780,10 @@ fn read_sessions_with_leftovers(reader: &Connection) -> rusqlite::Result<PassLis
             .collect();
     listed.extend(hand_overs.iter().copied());
     sessions.extend(hand_overs.iter().copied());
+    for helper in QueueItemReader::new(reader).pending_helper_dispatches(None)? {
+        listed.insert(helper.session_id);
+        sessions.insert(helper.session_id);
+    }
     let mut interrupted: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for request in read_interrupted_requests(reader, None)? {
         sessions.insert(request.session_id);

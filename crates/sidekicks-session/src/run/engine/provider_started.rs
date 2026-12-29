@@ -43,7 +43,7 @@ use crate::run::read::{RunRead, RunStateReader, read_run_provider};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
-mod approved_helper;
+mod direct_helper;
 
 /// The disposition of a turn the provider already started with kept messages.
 #[derive(Debug)]
@@ -182,7 +182,7 @@ impl RunEngine {
         .await
     }
 
-    // Both a provider start and a direct retry must pass every setup gate before
+    // Both a provider start and a direct input must pass every setup gate before
     // their own run can carry a turn. Resolve live authority after entering starting.
     async fn admit_queued_helper(
         &self,

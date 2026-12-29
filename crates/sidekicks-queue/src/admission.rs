@@ -446,22 +446,6 @@ impl QueueAdmission {
         done.send_replace(true);
     }
 
-    // Under the queue hold, leave a displaced helper's words on its own queue for retry.
-    async fn accepts_opening(
-        &self,
-        run_id: RunId,
-        item: &QueueItemRecord,
-        driver: &dyn ProviderDriver,
-        cause: QueueItemDeliveryFailureCause,
-    ) -> Result<bool, QueueError> {
-        if let Err(error) = crate::delivery::check_followup(&self.deps.providers, item, driver) {
-            self.deps.openings.remove(run_id);
-            self.record_failed_opening(item, &error, cause).await?;
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
     async fn start_queued(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -532,7 +516,7 @@ impl QueueAdmission {
                 }
             };
             let start_failed = QueueItemDeliveryFailureCause::StartFailed;
-            let (mut opening, mut driver_opening) = loop {
+            let (opening, driver_opening) = loop {
                 match self.run_first_compactions(session_id, run_id, None).await? {
                     CompactionsRun::Ran { has_ended } => has_ended_item |= has_ended,
                     // The run stays queued for the daemon's next start.
@@ -596,15 +580,6 @@ impl QueueAdmission {
                             pending = self.pending_reservation(run_id);
                             continue;
                         }
-                        if binding.hand_over.is_none()
-                            && !self
-                                .accepts_opening(run_id, &opening, driver.as_ref(), start_failed)
-                                .await?
-                        {
-                            has_ended_item = true;
-                            pending = self.pending_reservation(run_id);
-                            continue;
-                        }
                         if let Some((source, prompt)) = &initial.prompt
                             && *source == provider
                             && binding.hand_over.is_none()
@@ -632,7 +607,7 @@ impl QueueAdmission {
                         self.deps.openings.remove(run_id);
                         pending = self.pending_reservation(run_id);
                     }
-                    // Compactions and refused follow-ups can leave a run with nothing to open.
+                    // Compactions and canceled openings can leave a run with nothing to open.
                     None if has_ended_item && is_placed => {
                         return self
                             .stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
@@ -666,22 +641,6 @@ impl QueueAdmission {
             } else {
                 None
             };
-            // Only a confirmed move can displace a helper. Keep its reservation until then.
-            if switch_hold.is_some()
-                && let Some(item) = &opening
-                && item
-                    .body
-                    .as_message()
-                    .is_some_and(|message| message.followup.is_some())
-            {
-                let _queue = self.deps.session_lock.hold_session(session_id).await;
-                if !self
-                    .accepts_opening(run_id, item, driver.as_ref(), start_failed)
-                    .await?
-                {
-                    (opening, driver_opening) = (None, DriverOpening::for_brief());
-                }
-            }
             let hand_over = binding.hand_over.clone();
             let follow = hand_over.as_ref().and_then(|_| {
                 self.deps

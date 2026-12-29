@@ -7,19 +7,19 @@ use std::sync::Arc;
 use sidekicks_contracts::agent::definition::{AgentId, AgentNativeAccess, AgentNativeRole};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, MessageText};
-use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{
     HelperRewind, HelperRewindResult, NativeAgentOptions, NativeCallbackSelector, NativeHelpers,
-    NativeServerSelector, PeerToolCheck, compose_helper_followup,
+    NativeServerSelector, PeerToolCheck,
 };
 use sidekicks_provider::driver::run_control::{
     HelperStopOutcome, HelperStopParams, HelperStopReason,
 };
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
@@ -29,7 +29,6 @@ use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
-use crate::session::establishment::resume::ask_helper_again;
 use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::control::ClaudeControlRequest;
 
@@ -216,6 +215,16 @@ impl NativeHelpers for ClaudeDriver {
     }
 
     fn has_held_helper(&self, run_id: RunId) -> bool {
+        self.helper_accepts_input(run_id, true)
+    }
+
+    fn can_steer_helper(&self, run_id: RunId, _origin: OutboundTextOrigin) -> bool {
+        self.helper_accepts_input(run_id, false)
+    }
+}
+
+impl ClaudeDriver {
+    fn helper_accepts_input(&self, run_id: RunId, require_hold: bool) -> bool {
         let Ok(parts) = self.run_parts(run_id) else {
             return false;
         };
@@ -235,15 +244,7 @@ impl NativeHelpers for ClaudeDriver {
             && pauses
                 .helper_stop_reason(&route.session_id, route.agent_id.as_str())
                 .is_none()
-            && pauses.is_helper_held(&route.session_id, route.agent_id.as_str())
-    }
-
-    fn helper_followup(
-        &self,
-        subagent_id: &SubagentId,
-        content: &MessageContent,
-    ) -> MessageContent {
-        compose_helper_followup(&ask_helper_again(subagent_id), content)
+            && (!require_hold || pauses.is_helper_held(&route.session_id, route.agent_id.as_str()))
     }
 }
 

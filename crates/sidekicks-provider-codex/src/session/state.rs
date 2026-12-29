@@ -105,6 +105,8 @@ pub(crate) struct CodexUnsettledOutputSpeedRun {
 pub(crate) enum CodexSteerContent {
     /// A message.
     Message,
+    /// A message for one admitted helper's own turn.
+    Helper(RunId),
     /// A queued instruction to implement a plan, only for an active Build turn.
     Build,
     /// The answers to a held continuation. Never a queued message.
@@ -231,6 +233,9 @@ pub(crate) struct CodexSessionRecord {
     /// what its turn still holds, and the turn's end lets go of the rest. A turn's entry stays
     /// until its end, so its places count every steer the turn took.
     pub(crate) unechoed_steers_by_turn_id: HashMap<String, CodexUnechoedSteers>,
+    /// Direct openings await the exact admitted child's own echo. A lost
+    /// turn/start reply leaves the turn id to the child's actual start frame.
+    pub(crate) helper_openings: HashMap<RunId, (QueueItemId, oneshot::Sender<()>)>,
     /// Every run of the person's own `userPromptSubmit` hook handlers on a live turn's prompts,
     /// by turn id, in the order Codex reported them; each leaves with its turn's end.
     pub(crate) prompt_hook_runs_by_turn_id: HashMap<String, Vec<CodexPromptHookRun>>,
@@ -394,6 +399,7 @@ impl CodexSessionRecord {
             interrupted_run_by_turn_id: Vec::new(),
             interrupting_turn_ids: HashSet::new(),
             unechoed_steers_by_turn_id: HashMap::new(),
+            helper_openings: HashMap::new(),
             prompt_hook_runs_by_turn_id: HashMap::new(),
             last_steer_send: None,
             pause_run_id_by_turn_id: HashMap::new(),
@@ -672,7 +678,9 @@ impl CodexUnechoedSteers {
             .filter(|steer| {
                 matches!(
                     steer.content,
-                    CodexSteerContent::Message | CodexSteerContent::Build
+                    CodexSteerContent::Message
+                        | CodexSteerContent::Helper(_)
+                        | CodexSteerContent::Build
                 )
             })
             .map(|steer| steer.message_id)

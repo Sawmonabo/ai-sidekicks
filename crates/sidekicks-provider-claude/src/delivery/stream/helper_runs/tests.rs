@@ -85,13 +85,18 @@ pub(in super::super) fn lifecycle_rows(
 }
 
 /// The `task_notification` that ends the helper `task_id` with `status`.
-pub(in super::super) fn helper_ended(task_id: &str, status: &str, summary: &str) -> Value {
+pub(in super::super) fn helper_ended(
+    task_id: &str,
+    call: &str,
+    status: &str,
+    summary: &str,
+) -> Value {
     json!({
         "type": "system",
         "subtype": "task_notification",
         "session_id": SCRIPTED_PROVIDER_SESSION_ID,
         "task_id": task_id,
-        "tool_use_id": "call-1",
+        "tool_use_id": call,
         "status": status,
         "summary": summary,
     })

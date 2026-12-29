@@ -50,6 +50,8 @@ struct ClaudeHelperRecord {
     model: Option<ProviderToken>,
     // A resume can reuse the run id. An ordinary end still admits a late receipt.
     invocation: Option<Arc<()>>,
+    /// A refused setup absorbs the invocation and must not accept its counters.
+    is_refused: bool,
     /// The call its start named.
     start_call_id: Option<String>,
     /// The run.
@@ -159,29 +161,38 @@ impl ClaudeHelperResumes {
             .insert(start.emission.subagent_id.clone(), start);
     }
 
-    /// Records the helper `agent_id`'s newest own run `run_id`, started under `start_call_id`
-    /// beneath `parent`.
+    /// Record the helper's latest accepted start and its carrier.
     pub(super) fn record_start(
         &mut self,
-        agent_id: &str,
         start_call_id: Option<&str>,
         run_id: RunId,
-        parent: ClaudeBoundRun,
-        role: Option<String>,
+        route: &ClaudeChildRunRoute,
         model: Option<ProviderToken>,
     ) {
         self.helpers.insert(
-            agent_id.to_owned(),
+            route.agent_id.as_str().to_owned(),
             ClaudeHelperRecord {
-                role,
+                role: route.role.clone(),
                 model,
+                is_refused: route.is_refused,
                 invocation: Some(Arc::new(())),
                 start_call_id: start_call_id.map(str::to_owned),
                 run_id,
-                parent,
+                parent: ClaudeBoundRun {
+                    run_id: route.parent_run_id,
+                    binding_id: route.binding_id.clone(),
+                },
                 is_interrupted: false,
             },
         );
+    }
+
+    /// A final Agent result can follow the notification that retired the live route.
+    /// A refused, parked or superseded invocation has no eligible carrier.
+    pub(super) fn progress_target(&self, agent_id: &str) -> Option<(RunId, ClaudeBoundRun)> {
+        let record = self.helpers.get(agent_id)?;
+        (record.invocation.is_some() && !record.is_refused)
+            .then(|| (record.run_id, record.parent.clone()))
     }
 
     /// Records how the helper `agent_id`'s own run `run_id` ended, where it is still the newest.

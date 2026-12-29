@@ -1,7 +1,7 @@
 //! A helper's child run: started when routing reads the helper's start, beneath the run of the
 //! helper that launched it unless the daemon refused that run, else the lead run, bound by the
 //! agent id its frames and requests carry once the run engine answers, and moved on the helper's
-//! own `task_notification` or retired when a replacement starts before that notification. A
+//! own notification, confirmed background removal or replacement start. A
 //! helper started again in the same process goes beneath the run that read the `SendMessage` call
 //! its start names, else, for a start naming its newest own run's call, beneath that run's parent;
 //! a start naming a call not read yet is parked until the call is read, or the helper's next frame
@@ -14,6 +14,8 @@
 //! session's task before any later arrival, so a request of the helper finds its run bound. A new
 //! child run names the ask, model and effort its `Agent` call asked for, read from the call's
 //! pre-tool hook, which Claude Code answers before it runs the call.
+
+use std::sync::Arc;
 
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
@@ -38,6 +40,7 @@ use crate::DESCRIPTOR;
 use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeTaskFrame};
 use crate::delivery::system::{ClaudeHelperEnd, read_claude_helper_end};
 use crate::event_normalizer::{ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal};
+use crate::frame_routing::ClaudeConfirmedEnd;
 use crate::hooks::callbacks::helper_calls::ClaudeHelperOpening;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute};
 
@@ -53,6 +56,7 @@ impl ClaudeDeliveryStream {
         session: &ClaudeSessionStream,
         lead_at_read: Option<ClaudeBoundRun>,
         signal: Option<&ClaudeSubagentLifecycleSignal>,
+        confirmed: Option<&ClaudeConfirmedEnd>,
         emission: SubagentLifecycleEmission,
     ) {
         // A helper id the transcript cannot hold names no helper a row or a node could show.
@@ -64,6 +68,13 @@ impl ClaudeDeliveryStream {
         let routes = &self.dependencies.routes;
         let turn_lead = lead_at_read.or_else(|| routes.lead_run_on(session.session_id));
         let prior = routes.child_route_for(session.session_id, &emission.subagent_id);
+        if let Some(end) = confirmed
+            && prior
+                .as_ref()
+                .is_none_or(|(_, route)| !Arc::ptr_eq(&end.backgrounded, &route.backgrounded))
+        {
+            return;
+        }
         // When the foreground result already emitted the end row, only the start arrives.
         // Either way, retire the previous invocation before a resume can reuse its run id.
         if let Some(start) =
@@ -134,9 +145,20 @@ impl ClaudeDeliveryStream {
                     return;
                 };
                 // A helper's end names the child run its start was given.
-                let child_run_id = prior.map(|(run_id, _)| run_id);
-                self.send_lifecycle_row(session, &carrier, &emission, subagent_id, child_run_id)
+                let child_run_id = prior.as_ref().map(|(run_id, _)| *run_id);
+                let payload = subagent_payload(
+                    session,
+                    &carrier,
+                    subagent_id,
+                    child_run_id,
+                    start_call_of(&emission),
+                );
+                self.send_lifecycle_row(session, &carrier, emission.event_type, payload)
                     .await;
+                if let (Some(end), Some((run_id, route))) = (confirmed, prior) {
+                    self.finish_helper(session, run_id, &route, ClaudeHelperEnd::Confirmed(end))
+                        .await;
+                }
             }
         }
     }
@@ -157,9 +179,11 @@ impl ClaudeDeliveryStream {
         let parent_task_id = signal.and_then(|signal| signal.parent_task_id.as_deref());
         // A launcher whose route retired, was never seen or holds a run the daemon refused falls
         // to the lead.
+        let launcher = parent_task_id.and_then(|parent| self.helper_run(session, parent));
+        let launcher_known = parent_task_id.is_none() || launcher.is_some();
         let carrier = resume
             .and_then(|resume| resume.carrier.clone())
-            .or_else(|| parent_task_id.and_then(|parent| self.helper_run(session, parent)))
+            .or(launcher)
             .or_else(|| turn_lead.cloned());
         let carrier = self
             .open_carrier(session, carrier, turn_lead, emission.event_type)
@@ -184,6 +208,7 @@ impl ClaudeDeliveryStream {
                 }),
             )
         };
+        let mut is_launch = false;
         let (run_id, refusal) = match start {
             ClaudeHelperStart::BeforeCut => return None,
             ClaudeHelperStart::Running(run_id) => (Some(run_id), None),
@@ -193,6 +218,10 @@ impl ClaudeDeliveryStream {
                     .and_then(|call_id| session.lock().helper_calls.remove(call_id));
                 let (ask, model_id, effort, _opening) = match helper_call {
                     Some(ClaudeHelperOpening { call, opening }) => {
+                        // A resume can name its SendMessage or even the original launch.
+                        is_launch = resume.is_none()
+                            && launcher_known
+                            && call.caller_agent_id.as_deref() == parent_task_id;
                         (call.ask, call.model_id, call.effort, opening)
                     }
                     None => (None, None, None, None),
@@ -201,7 +230,7 @@ impl ClaudeDeliveryStream {
                     model.clone_from(&model_id);
                 }
                 let child = InboundDelivery::ChildRun {
-                    approval: None,
+                    direct: None,
                     binding: DeliveryBinding {
                         binding_id: carrier.binding_id.clone(),
                         operation: parent_tool_call_id.map(|correlation_key| DeliveryOperation {
@@ -221,7 +250,7 @@ impl ClaudeDeliveryStream {
                             .and_then(|signal| signal.subagent_type.as_deref())
                             .and_then(|role| FreeFormText::new(role.to_owned()).ok()),
                         provider_path: None,
-                        ask,
+                        ask: ask.or_else(|| signal.and_then(|start| start.prompt.clone())),
                         model_id,
                         effort,
                         start_call_id: start_call_of(emission),
@@ -260,35 +289,29 @@ impl ClaudeDeliveryStream {
                 turn_cap.filter(|_| refusal.is_none()),
             )
             .await;
-            routes.bind_child_run(
-                run_id,
-                ClaudeChildRunRoute {
-                    role: role.clone(),
-                    turn_cap,
-                    turn_number,
-                    session_id: session.session_id,
-                    agent_id: subagent_id.clone(),
-                    parent_run_id: carrier.run_id,
-                    binding_id: carrier.binding_id.clone(),
-                    is_refused: refusal.is_some(),
-                    is_effort_reported: false,
-                    backgrounded: signal
-                        .and_then(|start| start.backgrounded.clone())
-                        .unwrap_or_default(),
-                },
-            );
+            let route = ClaudeChildRunRoute {
+                role,
+                turn_cap,
+                turn_number,
+                session_id: session.session_id,
+                agent_id: subagent_id.clone(),
+                parent_run_id: carrier.run_id,
+                binding_id: carrier.binding_id.clone(),
+                is_refused: refusal.is_some(),
+                is_effort_reported: false,
+                backgrounded: signal
+                    .and_then(|start| start.backgrounded.clone())
+                    .unwrap_or_default(),
+            };
+            session
+                .lock()
+                .helper_resumes
+                .record_start(parent_tool_call_id, run_id, &route, model);
+            routes.bind_child_run(run_id, route);
             // Its new own run clears a stop that is not final; refused again, it is stopped
             // again below.
             lock(&self.dependencies.pauses)
                 .release_helper(session.session_id, &emission.subagent_id);
-            session.lock().helper_resumes.record_start(
-                &emission.subagent_id,
-                parent_tool_call_id,
-                run_id,
-                carrier.clone(),
-                role,
-                model,
-            );
         }
         let is_refused = refusal.is_some();
         // A refused helper still runs in Claude Code: its next tool use is denied, so it reports
@@ -302,7 +325,16 @@ impl ClaudeDeliveryStream {
         }
         let child_run_id =
             run_id.or_else(|| routes.child_run_for(session.session_id, &emission.subagent_id));
-        self.send_lifecycle_row(session, &carrier, emission, subagent_id, child_run_id)
+        let mut payload = subagent_payload(
+            session,
+            &carrier,
+            subagent_id,
+            child_run_id,
+            start_call_of(emission),
+        );
+        payload.task = signal.and_then(|start| start.task.clone());
+        payload.is_launch = is_launch && run_id.is_some() && payload.parent_tool_call_id.is_some();
+        self.send_lifecycle_row(session, &carrier, emission.event_type, payload)
             .await;
         // A helper started in the background is there from its start.
         if run_id.is_some()
@@ -439,6 +471,7 @@ impl ClaudeDeliveryStream {
             .record_end(agent_id, child_run_id, is_interrupted, end);
         let kind = match end {
             ClaudeHelperEnd::Notification(_) => "system/task_notification",
+            ClaudeHelperEnd::Confirmed(end) => end.frame_kind,
             ClaudeHelperEnd::Replaced(_) => "system/task_started",
         };
         self.send(session, delivery, Some(kind)).await;
@@ -492,30 +525,17 @@ impl ClaudeDeliveryStream {
         &self,
         session: &ClaudeSessionStream,
         carrier: &ClaudeBoundRun,
-        emission: &SubagentLifecycleEmission,
-        subagent_id: SubagentId,
-        child_run_id: Option<RunId>,
+        event_type: SubagentLifecycleEventType,
+        payload: SubagentLifecyclePayload,
     ) {
-        let payload = subagent_payload(
-            session,
-            carrier,
-            subagent_id,
-            child_run_id,
-            start_call_of(emission),
-        );
-        let row = match emission.event_type {
+        let row = match event_type {
             SubagentLifecycleEventType::Started => LateAppendableRow::AgentSubagentStarted(payload),
             SubagentLifecycleEventType::Completed => {
                 LateAppendableRow::AgentSubagentCompleted(payload)
             }
         };
-        self.send_row(
-            session,
-            carrier,
-            row,
-            lifecycle_wire_type(emission.event_type),
-        )
-        .await;
+        self.send_row(session, carrier, row, lifecycle_wire_type(event_type))
+            .await;
     }
 }
 
@@ -575,6 +595,8 @@ fn subagent_payload(
         subagent_id,
         child_run_id,
         parent_tool_call_id,
+        task: None,
+        is_launch: false,
         source_epoch: None,
         source_position: None,
     }

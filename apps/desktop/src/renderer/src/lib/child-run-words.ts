@@ -7,11 +7,30 @@ import {
 } from "@ai-sidekicks/contracts/transcript/search";
 import { readWireString } from "./wire/strings.js";
 import { parseInstant } from "./instant.js";
-import { formatClockTime, formatCount } from "./wire/figures.js";
+import {
+  UNREADABLE_FIGURE,
+  formatClockTime,
+  formatCompactCount,
+  formatCount,
+  formatUsdMicros,
+} from "./wire/figures.js";
 
 /** The live count on an interruption or the working line. */
 export function runningChildrenWords(count: number): string {
   return `${formatCount(count)} ${count === 1 ? RUNNING_CHILD_LABEL : RUNNING_CHILDREN_LABEL}`;
+}
+
+/** A missing reading is distinct from a measured zero, including on a finished child. */
+export function childUsageWords(head: ChildRunHead, locale: string): string {
+  const count = (value: number | null, unit: string): string => {
+    const figure = value === null ? UNREADABLE_FIGURE : formatCompactCount(value, locale);
+    return `${figure} ${unit}${value === 1 ? "" : "s"}`;
+  };
+  return [
+    count(head.toolCount, "tool"),
+    count(head.tokens, "token"),
+    head.spendUsdMicros === null ? UNREADABLE_FIGURE : formatUsdMicros(head.spendUsdMicros),
+  ].join(" · ");
 }
 
 const ACTIVE_VERBS: Readonly<Record<ToolCallActionKind, string>> = {

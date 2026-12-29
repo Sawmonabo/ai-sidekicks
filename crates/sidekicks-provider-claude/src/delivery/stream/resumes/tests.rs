@@ -21,8 +21,13 @@ async fn a_resume_before_its_call_waits_for_the_call_or_the_helpers_next_frame()
     session.frame(&helper_started("caller", "local_agent", "call-caller"));
     session.frame(&helper_started("early", "local_agent", "call-early"));
     session.frame(&helper_started("late", "local_agent", "call-late"));
-    session.frame(&helper_ended("early", "completed", "Reported"));
-    session.frame(&helper_ended("late", "completed", "Reported"));
+    session.frame(&helper_ended(
+        "early",
+        "call-early",
+        "completed",
+        "Reported",
+    ));
+    session.frame(&helper_ended("late", "call-late", "completed", "Reported"));
     settle().await;
     let caller_run = session
         .start
@@ -49,7 +54,12 @@ async fn a_resume_before_its_call_waits_for_the_call_or_the_helpers_next_frame()
         Some("caller"),
     ));
     session.frame(&helper_text("message-5", "late"));
-    session.frame(&helper_ended("late", "completed", "Reported again"));
+    session.frame(&helper_ended(
+        "late",
+        "send-late",
+        "completed",
+        "Reported again",
+    ));
     settle().await;
 
     let (lead, caller) = (Some(lead_run), Some(caller_run));

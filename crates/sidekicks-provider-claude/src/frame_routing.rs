@@ -1,14 +1,14 @@
 //! Each Claude Code frame through its session's routing band, on the reader under the band's lock:
 //! the thread router decides whether it projects, the usage accountant meters it, a helper's
-//! `task_started` registers its child thread and its `task_notification`, or for a foreground
-//! helper its helper-tool call's result, completes it, and the session thread's own handshake and
+//! `task_started` registers its child thread and its terminal report or foreground
+//! tool result completes it, and the session thread's own handshake and
 //! whole `/` list are tapped. A thread's usage is the sum of its assistant messages, each message's
 //! last reading counted once, and a lead turn's `result` confirms the thread's sum: the turn's own
 //! `usage` raises it where the messages read short of it. Each change names the message whose
 //! request it belongs to and what prices that request; a `result`'s names the turn's last message.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
@@ -46,6 +46,8 @@ use crate::session::transport::declarations::{
     self, ClaudeHelperTaskRuns, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
 };
 
+mod helper_tasks;
+
 /// Both the registration and the run binding share the original frame's wait.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeCallRegistration {
@@ -81,6 +83,10 @@ pub(crate) struct ClaudeRoutedObservation {
     pub(crate) route: ThreadFrameRoute,
     /// Each helper that started or ended, a start ahead of the frame's own rows.
     pub(crate) helper_lifecycle: Vec<SubagentLifecycleEmission>,
+    /// Native outcomes confirmed without a task notification.
+    pub(crate) confirmed_ends: HashMap<String, ClaudeConfirmedEnd>,
+    /// A helper's own progress snapshot, accepted before its route can retire.
+    pub(crate) helper_progress: Option<(String, declarations::ClaudeHelperCounts)>,
     /// The single registered helper's original call, when a start resolves earlier frames.
     pub(crate) original_parent: Option<String>,
     /// The registration evidence for the calls on this frame.
@@ -89,6 +95,17 @@ pub(crate) struct ClaudeRoutedObservation {
     pub(crate) metered: Vec<ClaudeMeteredReading>,
     /// The output speed the session thread's handshake settled, for the run engine.
     pub(crate) settled_output_speed: Option<ClaudeSettledOutputSpeed>,
+}
+
+/// One invocation confirmed by a foreground result or a terminal update and removal.
+#[derive(Debug)]
+pub(crate) struct ClaudeConfirmedEnd {
+    /// The start's identity, shared with the route independently of delivery lag.
+    pub(crate) backgrounded: Arc<OnceLock<()>>,
+    /// Frame that confirmed the outcome.
+    pub(crate) frame_kind: &'static str,
+    /// Claude Code's terminal outcome for this invocation.
+    pub(crate) outcome: ClaudeHelperOutcome,
 }
 
 /// One frame handed back by the routing band with what it read off it, and each helper frame the
@@ -214,10 +231,12 @@ impl ClaudeFrameRouting {
         let Some(start) = &mut observation.subagent_lifecycle else {
             return Vec::new();
         };
-        let signal = start.clone();
-        let id = &signal.subagent_id;
+        let id = &start.subagent_id;
+        if id == provider_session_id {
+            return Vec::new();
+        }
         let known = band.helper_tasks.get(id);
-        if !signal.is_declared_helper && known.is_none() {
+        if !start.is_declared_helper && known.is_none() {
             return Vec::new();
         }
         let run_id = match &observation.helper_task_runs {
@@ -241,12 +260,12 @@ impl ClaudeFrameRouting {
             );
             return Vec::new();
         }
-        let launcher = signal
+        let launcher = start
             .parent_task_id
             .clone()
             .unwrap_or_else(|| provider_session_id.to_owned());
         let normalized = normalize_claude_subagent_lifecycle(
-            signal,
+            start,
             provider_session_id,
             registered.is_some(),
             |id| band.router.child_attribution_for(id).is_some(),
@@ -287,7 +306,7 @@ impl ClaudeFrameRouting {
             .entry(child_thread_id.clone())
             .or_insert_with(|| ClaudeHelperTask {
                 latest: ClaudeTaskRun::new(run_id),
-                registered: None,
+                ..ClaudeHelperTask::default()
             });
         // An unnumbered resume can inherit a newer list entry, never an ended run's number.
         let run = if run_id.is_none()
@@ -301,6 +320,14 @@ impl ClaudeFrameRouting {
             task.latest.clone()
         };
         // A resume names the new call on the task but keeps the first parent on messages.
+        let resumed = task.registered.is_some();
+        // The list can precede the start, including a new run of a known helper.
+        // An unnumbered resume cannot inherit the previous run's membership.
+        if start.is_backgrounded == Some(true) {
+            task.background = Some(run.clone());
+        } else if (resumed && !run.is_numbered()) || task.background.as_ref() != Some(&run) {
+            task.background = None;
+        }
         let original_parent = match task.registered.take() {
             Some(previous) => {
                 start.prior_outcome = previous.terminal;
@@ -317,6 +344,9 @@ impl ClaudeFrameRouting {
         start.backgrounded = Some(Arc::clone(&backgrounded));
         task.registered = Some(ClaudeRegisteredHelper {
             backgrounded,
+            resumed,
+            counts: None,
+            current_call: normalized.parent_tool_use_id.clone(),
             original_parent: original_parent.clone(),
             launcher,
             run,
@@ -350,7 +380,7 @@ impl ClaudeFrameRouting {
             if matches!(
                 &frame.frame.observation.helper_task_runs,
                 Some(ClaudeHelperTaskRuns::Event { .. })
-            ) && !accept_helper_runs(band, &frame.frame.observation)
+            ) && !helper_tasks::accept(band, &frame.frame.observation)
             {
                 continue;
             }
@@ -370,6 +400,8 @@ impl ClaudeFrameRouting {
             let mut released_routed = ClaudeRoutedObservation {
                 route: ThreadFrameRoute::Quarantined,
                 helper_lifecycle: Vec::new(),
+                confirmed_ends: HashMap::new(),
+                helper_progress: None,
                 original_parent: None,
                 call_registration: ClaudeCallRegistration::at(now),
                 metered: Vec::new(),
@@ -421,11 +453,23 @@ pub(crate) fn route_in_band(
     let mut routed = ClaudeRoutedObservation {
         route: ThreadFrameRoute::Quarantined,
         helper_lifecycle: Vec::new(),
+        confirmed_ends: HashMap::new(),
+        helper_progress: None,
         original_parent: None,
         call_registration: ClaudeCallRegistration::at(now),
         metered: std::mem::take(&mut band.usage_tally.unrouted),
         settled_output_speed: None,
     };
+    if observation.subagent_id.as_deref() == Some(provider_session_id)
+        && !observation.unresolved_parent
+    {
+        // A helper id that collides with the session cannot authorize lead output.
+        return ClaudeRoutedFrames {
+            frame,
+            routed,
+            released_helper_frames,
+        };
+    }
     if observation.unresolved_parent {
         let Some(child) = observation
             .subagent_id
@@ -444,7 +488,7 @@ pub(crate) fn route_in_band(
     }
     // An older run cannot complete the live thread, move it to the background or reach the
     // delivery task that closes the helper's run, calls and controls.
-    if !accept_helper_runs(band, observation) {
+    if !helper_tasks::accept(band, observation) {
         observation.subagent_lifecycle = None;
         observation.backgrounded_helper_id = None;
         return ClaudeRoutedFrames {
@@ -515,88 +559,6 @@ pub(crate) fn route_in_band(
         frame: frame.frame,
         routed,
         released_helper_frames,
-    }
-}
-
-// The latest list supplies evidence for starts that have not arrived yet. A listed task gets
-// no route. Its evidence expires at the first list that omits it unless a start registered it.
-fn accept_helper_runs(
-    band: &mut ClaudeSessionRoutingBand,
-    observation: &declarations::ClaudeInboundFrameObservation,
-) -> bool {
-    match &observation.helper_task_runs {
-        Some(ClaudeHelperTaskRuns::Event {
-            task_id,
-            run_id,
-            terminal,
-        }) => {
-            let Some(task) = band.helper_tasks.get_mut(task_id) else {
-                return true;
-            };
-            // A replacement can be listed before it starts. A numbered terminal report
-            // still belongs to the original invocation while its registration is current.
-            let is_ending =
-                terminal.is_some() || observation.frame_kind == "system/task_notification";
-            if let Some(id) = run_id
-                && !(is_ending
-                    && task
-                        .registered
-                        .as_ref()
-                        .is_some_and(|start| start.run.matches(id)))
-            {
-                let is_active = band.router.child_attribution_for(task_id).is_some();
-                if !task.observe_run(id, is_active || is_ending) {
-                    return false;
-                }
-                // An update from a future run cannot move or end the previous registration.
-                if observation.frame_kind != "system/task_started"
-                    && task
-                        .registered
-                        .as_ref()
-                        .is_some_and(|start| start.run != task.latest)
-                {
-                    return false;
-                }
-            }
-            if let (Some(status), Some(start)) = (terminal, &mut task.registered) {
-                start.terminal = Some(*status);
-            }
-            true
-        }
-        Some(ClaudeHelperTaskRuns::Listed(entries)) => {
-            let listed: HashSet<_> = entries.iter().map(|(id, _)| id.as_str()).collect();
-            band.helper_tasks
-                .retain(|id, task| task.registered.is_some() || listed.contains(id.as_str()));
-            for (task_id, run_id) in entries {
-                let task = band.helper_tasks.entry(task_id.clone()).or_default();
-                if let Some(run_id) = run_id {
-                    task.observe_run(run_id, band.router.child_attribution_for(task_id).is_some());
-                }
-            }
-            true
-        }
-        None => true,
-    }
-}
-
-impl ClaudeHelperTask {
-    // The first numbered report can identify a start whose own run id was omitted.
-    fn observe_run(&mut self, run_id: &str, can_identify_start: bool) -> bool {
-        let order = self.latest.observe(run_id);
-        if order.is_lt() {
-            return false;
-        }
-        if can_identify_start
-            && let Some(registered) = &mut self.registered
-            && !registered.run.is_numbered()
-        {
-            // The previous run's last id can be replayed after an unnumbered resume.
-            if order.is_eq() {
-                return false;
-            }
-            registered.run = self.latest.clone();
-        }
-        true
     }
 }
 
@@ -696,8 +658,8 @@ impl ClaudeThreadMessages {
     }
 }
 
-// Usage is metered ahead of suppression, so a helper's spend counts though its rows do not; the
-// helpers a frame ends complete their child threads.
+// Meter usage on the originating thread before any rows are delivered. Display-only
+// task counters never enter that accountant.
 fn apply_route(
     band: &mut ClaudeSessionRoutingBand,
     frame: &ClaudeRoutableFrame,
@@ -710,6 +672,7 @@ fn apply_route(
         | ThreadFrameRoute::CarveOutUsage { .. }
         | ThreadFrameRoute::ChildTranscript { .. } => {
             routed.metered.extend(meter(band, frame));
+            routed.helper_progress = helper_tasks::progress(band, frame);
             complete_ended_helpers(band, frame, routed);
         }
         // The router records a held or quarantined frame itself; an ask travels as a request.
@@ -767,15 +730,17 @@ fn request_selectors(message_id: &str, request: &ClaudeMessageRequestFacts) -> U
     }
 }
 
-// Completes the child thread of each helper the frame ends: a `task_notification`'s, and a
-// foreground helper's whose helper-tool call a tool result answers, since Claude Code answers that
-// call only once the helper finished, whether or not its `task_notification` comes.
+// A notification ends the helper. A confirmed background removal or an answer
+// to a blocking foreground call can also end it if that notification is lost.
 fn complete_ended_helpers(
     band: &mut ClaudeSessionRoutingBand,
     frame: &ClaudeRoutableFrame,
     routed: &mut ClaudeRoutedObservation,
 ) {
     let observation = &frame.frame.observation;
+    if let Some(ClaudeHelperTaskRuns::Listed(entries)) = &observation.helper_task_runs {
+        helper_tasks::observe_list(band, entries, routed);
+    }
     if let Some(signal) = &observation.subagent_lifecycle
         && signal.signal == ClaudeSubagentSignal::SubagentStop
     {
@@ -799,10 +764,21 @@ fn complete_ended_helpers(
                 .and_then(|task| task.registered.as_mut())
             && start.launcher == frame.thread_id
         {
-            // The notification can arrive after the next start. Keep the native outcome
-            // of this invocation without overriding an explicit terminal task update.
-            if observation.completed_helper_id.as_deref() == Some(helper_id.as_str()) {
-                start.terminal.get_or_insert(ClaudeHelperOutcome::Completed);
+            // A resumed task retains the first launch call in its message frames.
+            // A late result for that call must never close its replacement.
+            if observation.completed_helper_id.is_some() {
+                if !start.matches_result(&helper_id, frame) {
+                    continue;
+                }
+                let outcome = *start.terminal.get_or_insert(ClaudeHelperOutcome::Completed);
+                routed.confirmed_ends.insert(
+                    helper_id.clone(),
+                    ClaudeConfirmedEnd {
+                        outcome,
+                        frame_kind: "user",
+                        backgrounded: Arc::clone(&start.backgrounded),
+                    },
+                );
             }
             complete_helper(band, &helper_id, Some(call_id.clone()), routed);
         }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::binding::AgentBindingOverrides;
 use crate::agent::definition::{AgentDefinitionId, AgentId};
 use crate::agent::tree::{AgentTreeMember, ChildHandle};
+use crate::event::envelope::SourceEpoch;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::method::{KeyedRequest, methods};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -20,7 +21,7 @@ use crate::provider::driver::methods::{
     PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_REASON_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN,
 };
 use crate::provider::id::ProviderId;
-use crate::provider::tool_call::ToolCallAction;
+use crate::provider::tool_call::{ToolCallAction, ToolCallId};
 use crate::run::failure_cause::RunFailureCause;
 use crate::run::id::RunId;
 use crate::run::queue::MessageContent;
@@ -243,6 +244,24 @@ pub struct ChildRunFailureReason {
     pub provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
+/// The tool call that first launched a provider helper, on the run that issued it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HelperLaunch {
+    /// The original carrier.
+    pub run_id: RunId,
+    /// The call on that carrier.
+    pub call_id: ToolCallId,
+    /// The launch's epoch where its provider supplied a stamp.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SourceEpoch")]
+    pub source_epoch: Option<SourceEpoch>,
+}
+
 /// What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
 /// with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
 /// and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
@@ -283,6 +302,10 @@ pub struct ChildRunHead {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<MessageContent>")]
     pub ask: Option<MessageContent>,
+    /// The provider's short task description, if supplied apart from the ask.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<MessageContent>")]
+    pub task: Option<MessageContent>,
     /// The model.
     pub model_id: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
     /// The effort, as one word.
@@ -293,12 +316,18 @@ pub struct ChildRunHead {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>")]
     pub effort: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
-    /// The tool calls it made.
-    pub tool_count: SafeInt<0>,
-    /// Its tokens.
-    pub tokens: SafeInt<0>,
-    /// Its spend.
-    pub spend_usd_micros: UsdMicros,
+    /// Its tool calls, when measured.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
+    pub tool_count: Option<SafeInt<0>>,
+    /// Its tokens, when measured.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
+    pub tokens: Option<SafeInt<0>>,
+    /// Its own spend, when priced.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<UsdMicros>")]
+    pub spend_usd_micros: Option<UsdMicros>,
     /// When it started.
     #[garde(dive)]
     pub started_at: WireInstant,
@@ -370,6 +399,14 @@ pub enum ChildRunLink {
         run_id: RunId,
         /// Its handle.
         child_handle: ChildHandle,
+        /// The original verified launch, even after the helper took another message.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "HelperLaunch")]
+        launch: Option<HelperLaunch>,
         /// The helper it is a child of, when it is not the run's own.
         #[serde(
             default,
@@ -584,6 +621,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentRunRejectedPayload>(),
         Definition::read::<AgentChildRunLinkListRequest>(),
         Definition::read::<ChildRunFailureReason>(),
+        Definition::read::<HelperLaunch>(),
         Definition::read::<ChildRunHead>(),
         Definition::read::<ChildRunLink>(),
         Definition::read::<ChildRunRejection>(),

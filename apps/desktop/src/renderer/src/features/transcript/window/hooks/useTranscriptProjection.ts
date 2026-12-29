@@ -31,6 +31,7 @@ import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { SentMessagePlacement, type PlacedQueue, type WaitingRow } from "../../queue/placement.js";
 import { type RunEntitiesByRunId } from "../../runs/groups.js";
+import { DispatchLaunches, type DispatchScope } from "../../dispatches/launches.js";
 import { type SystemMessageContext } from "../../system-messages/kinds.js";
 import { namesSwitchedAccount } from "../../system-messages/binding.js";
 import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../transcript-window.js";
@@ -43,6 +44,8 @@ export interface TranscriptProjection {
   /** The log's rows, with no waiting row among them: what the run group fold reads. */
   readonly logWindow: TranscriptWindowModel;
   readonly childLinks: readonly ChildRunLink[];
+  /** Child conversations and verified launches, including for reads outside the viewport. */
+  readonly dispatchScope: DispatchScope;
   readonly handBackLabels: ReadonlyMap<string, string>;
   /** The waiting rows' events, in the order drawn, which follow every row of `logWindow`. */
   readonly waitingTail: readonly ProjectedSessionEvent[];
@@ -95,6 +98,7 @@ export function useTranscriptProjection(
   );
   const held = sessionStore.heldValues.valueOf(HELD_WINDOW, () => ({
     derivation: new TranscriptWindowDerivation(),
+    dispatchScope: new DispatchLaunches(),
     placement: new SentMessagePlacement(sessionStore.sessionId),
   }));
   const providers = useProviderSections();
@@ -208,6 +212,10 @@ export function useTranscriptProjection(
   );
   const children = usePushDrivenRead(links);
   const childLinks = children.kind === "loaded" ? children.value.children : NO_CHILDREN;
+  const dispatchScope = useMemo(
+    () => held.dispatchScope.read(childLinks, child),
+    [held, childLinks, child],
+  );
   const counts = children.kind === "loaded" ? children.value.interruptedTurns : undefined;
   const interruptedTurns = useMemo(
     () => new Map(counts?.map(({ rowId, live }) => [rowId, live] as const)),
@@ -246,8 +254,9 @@ export function useTranscriptProjection(
         held.placement.place(heldTranscript, sentEntries, queue, isTailLive).events,
         runEntities,
         messageContext,
+        dispatchScope,
       ),
-    [held, sentEntries, queue, isTailLive, runEntities, messageContext],
+    [held, sentEntries, queue, isTailLive, runEntities, messageContext, dispatchScope],
   );
   // A placement of its own, so a read's events leave the one the window's rows keep untouched. A
   // read is of the log behind the window, where no row waits.
@@ -280,7 +289,8 @@ export function useTranscriptProjection(
   return useMemo(
     () => ({
       childLinks,
-      logWindow: held.derivation.derive(placed.events, runEntities, messageContext),
+      dispatchScope,
+      logWindow: held.derivation.derive(placed.events, runEntities, messageContext, dispatchScope),
       waitingTail: placed.waitingEvents,
       handBackLabels: placed.handBackLabels,
       waitingRowByKey: placed.waitingRowByKey,
@@ -290,7 +300,16 @@ export function useTranscriptProjection(
       placeSentMessages,
       messageContext,
     }),
-    [placed, runEntities, held, deriveHeldWindow, placeSentMessages, messageContext, childLinks],
+    [
+      placed,
+      runEntities,
+      held,
+      deriveHeldWindow,
+      placeSentMessages,
+      messageContext,
+      childLinks,
+      dispatchScope,
+    ],
   );
 }
 
@@ -299,6 +318,7 @@ const NO_CHILDREN: readonly ChildRunLink[] = [];
 /** One session's derivation and the placement its log passes through first. */
 interface HeldWindow {
   readonly derivation: TranscriptWindowDerivation;
+  readonly dispatchScope: DispatchLaunches;
   readonly placement: SentMessagePlacement;
 }
 

@@ -5,8 +5,8 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ## Plan-002 — Queue Steer Pause Resume
 
 ```ts
-// The daemon's parent-to-child index mints this opaque handle once per provider helper ID
-// in a session. Only the daemon resolves it across all runs of that helper.
+// The session's child index resolves this opaque queue address across the child's runs.
+// A provider's own helper ID alone cannot identify a recipient.
 type ChildHandle = string & { readonly __brand: "ChildHandle" };
 type SessionMention = { sessionId: SessionId; text: string }; // exact @name including any · ID
 
@@ -77,18 +77,13 @@ interface AgentQueueItemCreateResponse {
   handedBackReason?: QueueItemHandBackReason;
   createdAt: string;
 }
-// Orchestration seam (D-013-9): Plan-013's orchestration-run-service composes with the daemon
-// queue-admission service IN-PROCESS, passing an OrchestrationRunLinkCarrier (see
-// orchestration-payloads.md §Plan-013) after its own admission pipeline passes. The in-process
-// admission API returns the minted RunId (the agent.run.queued emission's runId) alongside
-// queueItemId, and agent.run.queued carries the carrier fields durably (Spec-005 §Run Lifecycle
-// agent.run.queued row). The wire agent.queueItem.create method never accepts the carrier —
-// child-run creation goes through agent.run.create only.
+// The daemon records child identity and parentage on agent.run.queued. Clients address a
+// helper with agent.childRun.steer, including when direct delivery opens its next run.
 
 // `agent.queueItem.list`: a queue in the daemon's order.
 interface AgentQueueItemListRequest {
   sessionId: SessionId;
-  // A live child's own queue in place of the lead's. The same member narrows
+  // A child's own queue in place of the lead's. The same member narrows
   // agent.queueItem.subscribe, agent.queueItem.cancel and agent.queueItem.reorder, so a child's
   // pending rows work as the lead's do.
   childHandle?: ChildHandle;
@@ -754,7 +749,7 @@ interface AgentRunSubscribeRequest {
 }
 interface AgentQueueItemSubscribeRequest {
   sessionId: SessionId;
-  childHandle?: ChildHandle; // a live child's own queue in place of the lead's
+  childHandle?: ChildHandle; // the child's own queue in place of the lead's
   // Replays each item that changed after this cursor, at the cursor of its newest change, and each
   // item still waiting that nothing changed, at the newest cursor, before the live changes.
   afterCursor?: EventCursor;
@@ -795,20 +790,25 @@ interface RunQueueStreamFrame {
   changes: RunQueueStreamChange[];
 }
 
-// A steer addresses a reusable helper handle. Interrupt and pause also bind its exact run,
-// parent run and parent version. A missing child answers agent.childRun.notFound.
-// agent.childRun.controlRefused distinguishes childEnded from providerRefused.
+// A steer addresses the child conversation by session and handle. Pause and interrupt
+// additionally bind the current parent, its version and the exact child run.
+type AgentChildRunControlRefusedReason =
+  | "childEnded"
+  | "directInputUnavailable"
+  | "providerRefused";
+type AgentChildRunControlRefusedDetails = { reason: AgentChildRunControlRefusedReason };
 interface AgentChildRunSteerRequest {
   sessionId: SessionId;
   childHandle: ChildHandle;
   content: string;
-  clientIdempotencyKey: string; // a UUID; a retry's key is the failed steer's queue item id
-  // A retry, with its own words, of a child's steer that reads not delivered: it goes again as a
-  // new message at the end of the child's queue, and the failed one reads `superseded`.
+  clientIdempotencyKey: string; // UUID. Resending the same request returns its saved item.
+  // Edit a waiting message in place. For an explicit retry of a notDelivered message, send
+  // the same text to the same child and use the failed item ID as the idempotency key.
+  // A successful replacement supersedes the old item and queues the retry at the end.
   replacesQueueItemId?: QueueItemId;
 }
-// A steer answers AgentQueueItemCreateResponse. The child's queue supports Edit, Remove,
-// reorder and Send now. A steer can resume the held run or start the next helper run.
+// The result is AgentQueueItemCreateResponse. A queued item still awaits delivery.
+// A child's pending rows support Edit, Remove, reorder and Send now.
 interface AgentChildRunInterruptRequest {
   targetRunId: RunId;
   childRunId: RunId;
@@ -886,14 +886,15 @@ Plan-002's queue / intervention / pause-resume operations and a child's controls
 
 **What `agent.run.pause` and `agent.run.resume` realize, per provider.** Pause is a daemon feature, not a provider verb, and it writes no file. On a Claude Code lead it is two hooks registered in the session's `initialize` request and answered over the wire; on a child, on any provider, it is the daemon's pre-tool hook holding that child's next tool call, taken through the approval pipeline the daemon already owns; on a Codex lead it is the boundary interrupt. A hold ends only by an answer — allow from the resume, or deny carrying the person's typed words, which the child reads as its instruction — never by ending the hook, because any exit but a deny lets the held call run. The daemon sets each hook's timeout far past any wait a person would sit through — on Codex 10^12 seconds on the hook row and its entry's tool timeout together, because Codex cuts the call at the smaller of the two and a Codex hook that times out lets the call run — so a hold is lossless: the held call simply goes unanswered, the leg burns no tokens and loses nothing. A cancellation of a held callback is treated as a LOST pause and never as a release. There is no separate "pause now" operation: `agent.run.pause` and `agent.run.resume` are the whole control, and a continue after a pause is a send rather than an operation of its own.
 
-**A child's steer, interrupt and pause.** Each acts on the addressed helper. A bridged child uses its own run controls.
+**A child's steer, interrupt and pause.** Each acts on the selected child at any depth. A bridged agent uses its own run and conversation.
 
-- **The target.** The parent run and provider handle identify the helper across restarts. Pause and interrupt additionally identify its own run so a late press cannot reach a replacement.
-- **The mechanism, the same on every provider.** For a provider's own helper at any depth, a steer to a running child is the daemon's post-tool hook returning the words as added context aimed at that child — `agent_id` on Claude Code, the helper the hook input names on Codex — or, when it arrives as the child finishes, the continuation the helper-finish hook (`SubagentStop`) returns; the pause is the daemon's pre-tool hook holding the child's next call; the interrupt is that hold plus the end of its running command — never the provider's own stop-task tool; a steer to a held child answers the held call deny with the typed words; and a send into an ended child — completed, failed, or stopped at its token limit — goes through its parent, which is asked to message it (`SendMessage` on Claude Code, `followup_task` on Codex), and starts the helper's next run under the parent's current run. A steer lands at the child's next tool call, or as it finishes. Every helper a Codex agent starts is a multi-agent v2 helper, to which Codex refuses `turn/start` and `turn/steer`, so neither is ever sent to one; `turn/interrupt` reaches it.
-- **The pause toggle.** `agent.childRun.paused.update {paused: true}` takes the hold; `paused: false`, the toggle's second press, answers the held callback with allow. A cancellation of a held callback is a LOST pause, reported on the result as `holdLost`, never read as a release.
-- **Offered on every child.** Each control is the daemon's own hook on every provider, at any depth. What gates it is the provider's own support, read from the `capabilities` array of Claude Code's init frame and from Codex's schema and model lists, never from a version compare; a hook the CLI refuses at `initialize` keeps the control, with the reason as its hover label, which a press on the control also opens; the press shows only the reason and runs nothing. A control the provider then refuses answers `agent.childRun.controlRefused` with `providerRefused`, and the mechanism is never named to the person.
+- **Target.** Use the session and `childHandle` from [the child link](./orchestration-payloads.md#plan-013--multi-agent-orchestration). `head.canSteer` describes the conversation's eligibility. The driver checks the actual route at send time. A parent or model never selects a substitute recipient or relays the person's words. Pause and interrupt also check the child run, parent and parent version so a late request cannot reach a replacement.
+- **Live delivery.** A supported direct turn input targets the selected child's current turn. For example, Codex can steer a supported v1 child on its own thread. A helper with a registered hook can receive input at its own next callback. A held tool call can take the words as a denial. The provider checks support for opening an idle thread separately.
+- **Idle delivery.** Starting another run requires a supported direct opening on that same helper conversation. The daemon rechecks the owner, provider, paying account, parent and child identity, then reserves the opening on the new child run before sending. Only that run's receipt admits the message. After enqueue, a refused or returned opening records `notDelivered` with `startFailed`. An unanswered or mismatched receipt records `notReturned`. If a native child ends without taking its waiting input and no held continuation can take it, the message stays on the child with `runStopped`.
+- **Restart.** While the lead waits for recovery, the queue reserves each paused child's messages separately. A confirmed lead resume releases those reservations for direct delivery. It acknowledges only the lead's own queued words. A refused resume restores the provisional pause and leaves the messages waiting. An uncertain resume keeps its reservations until settlement. Recovery of an actual approval or question still carries its answer.
+- **Pause.** `agent.childRun.paused.update` takes a hold with `paused: true` and releases it with `paused: false`. A canceled callback reports `holdLost`. A provider that cannot take the requested control supplies the reason.
 - **Scope.** A child interrupt leaves its descendants and parent running. Stop all running, Interrupt everything and an undo of work after a selected point use the daemon’s own tree at every depth. Claude Code’s `stop_task` ends a helper permanently. Codex’s `turn/interrupt` leaves it able to continue. Only successful stops appear in `agent.children.stopped`. Adjacent agents with the same outcome share a row in dispatch order. A failure stays on the affected child.
 
-A handle that names no child of the run answers `agent.childRun.notFound`; any other refusal of the three is `agent.childRun.controlRefused`, with `reason` `childEnded` or `providerRefused`. Spec-003's V1 control set is the same three controls; these address them at a child.
+A missing child returns `agent.childRun.notFound`. For `agent.childRun.controlRefused`, `childEnded` means the child can no longer take the control, `directInputUnavailable` means there is no supported direct route for the message, and `providerRefused` means the provider declined the action. A refusal before enqueue leaves the text in the child composer. Interrupting an already finished child returns its state with `alreadyEnded`.
 
-`agent.queueItem.list` is the only `query` (idempotent read); the mutations are state-changing, per [API Payload Contracts §Procedure Types](./api-payload-contracts.md#procedure-types). The lead's interrupt is `agent.run.intervene {type: "interrupt"}`, and the person's steer is always a queue send, `agent.queueItem.create`: an edit of a waiting message is one `agent.queueItem.create` carrying `replacesQueueItemId`, and a new order is one `agent.queueItem.reorder`, never a client's cancel and resend. The two `subscription`s answer the shared subscribe acknowledgment and then send `StreamFrame` frames, never single events: each frame carries a batch of changes, each change with the cursor of the event it came from, or, for a subscriber too far behind the record ([Spec-006 §Required Behavior](../../specs/006-local-ipc-and-daemon-control.md#required-behavior)), one frame with no changes carrying the newest event cursor, after which the screen takes its snapshot read; a request carrying `afterCursor` first gets what the record holds past it, in the same frames. An `agent.run.subscribe` change carries `RunStateChangeEvent | AgentRunRolledBackEvent | RunSafetyBufferingUpdatedPayload` (the last is Codex's live safety-check hold, never appended, whose change carries the session's newest cursor; the state shape carries the `runVersion` comparand clients pass back as `expectedRunVersion`; the per-type non-state rollback arm — [Spec-005 §Run Lifecycle (runLifecycle)](../../specs/005-session-event-taxonomy-and-audit-log.md#run-lifecycle-runlifecycle) — rides the same stream so subscribers observe position rewinds without a fabricated transition). An `agent.queueItem.subscribe` change carries the item as it now stands, the `QueueItemSummary` projection, with the cursor of the `agent.queueItem.*` event that changed it; a reorder, which no event records, carries the session's newest cursor (a reorder has no event type of its own). All request/response shapes are the interfaces defined directly above; the Rust types live in `crates/sidekicks-contracts/src/run/control.rs` (CP-002-3), with the queue's in `run/queue.rs`, the intervention's in `run/intervention.rs` and a child's controls in `run/children.rs`, the generated TypeScript at the matching `.ts` paths under `crates/sidekicks-contracts/js/src/`, per the api-payload-contracts.md §Source-of-Truth Policy.
+`agent.queueItem.list` is the only `query` (idempotent read); the mutations are state-changing, per [API Payload Contracts §Procedure Types](./api-payload-contracts.md#procedure-types). The lead's interrupt is `agent.run.intervene {type: "interrupt"}`, and a steer uses `agent.queueItem.create` for the lead or `agent.childRun.steer` for a child. An edit uses the corresponding send method with `replacesQueueItemId`. A new order uses `agent.queueItem.reorder`. The two `subscription`s answer the shared subscribe acknowledgment and then send `StreamFrame` frames, never single events: each frame carries a batch of changes, each change with the cursor of the event it came from, or, for a subscriber too far behind the record ([Spec-006 §Required Behavior](../../specs/006-local-ipc-and-daemon-control.md#required-behavior)), one frame with no changes carrying the newest event cursor, after which the screen takes its snapshot read; a request carrying `afterCursor` first gets what the record holds past it, in the same frames. An `agent.run.subscribe` change carries `RunStateChangeEvent | AgentRunRolledBackEvent | RunSafetyBufferingUpdatedPayload` (the last is Codex's live safety-check hold, never appended, whose change carries the session's newest cursor; the state shape carries the `runVersion` comparand clients pass back as `expectedRunVersion`; the per-type non-state rollback arm — [Spec-005 §Run Lifecycle (runLifecycle)](../../specs/005-session-event-taxonomy-and-audit-log.md#run-lifecycle-runlifecycle) — rides the same stream so subscribers observe position rewinds without a fabricated transition). An `agent.queueItem.subscribe` change carries the item as it now stands, the `QueueItemSummary` projection, with the cursor of the `agent.queueItem.*` event that changed it; a reorder, which no event records, carries the session's newest cursor (a reorder has no event type of its own). All request/response shapes are the interfaces defined directly above; the Rust types live in `crates/sidekicks-contracts/src/run/control.rs` (CP-002-3), with the queue's in `run/queue.rs`, the intervention's in `run/intervention.rs` and a child's controls in `run/children.rs`, the generated TypeScript at the matching `.ts` paths under `crates/sidekicks-contracts/js/src/`, per the api-payload-contracts.md §Source-of-Truth Policy.

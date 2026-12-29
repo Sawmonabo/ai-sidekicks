@@ -94,6 +94,7 @@ async function renderPane(calls: AgentsPaneCalls) {
     return call.method === "transcript.childRun.expand"
       ? Promise.resolve({
           runId: WORKER_HELPER.childRunId,
+          earlierRunIds: [],
           parentRunId: DOCS_RUN_ID,
           state: WORKER_HELPER.state,
           entries: [],
@@ -150,6 +151,7 @@ function liveHead(
     agentName,
     ...(nickname === undefined ? {} : { nickname }),
     ask,
+    task: ask,
     modelId: "gpt-6-luna",
     effort: "medium",
     toolCount: 3,

@@ -175,6 +175,8 @@ pub(crate) fn read_claude_worker_shutdown_reason(
 pub(crate) enum ClaudeHelperEnd<'frame> {
     /// The provider reported the outcome.
     Notification(&'frame ClaudeTaskFrame),
+    /// A foreground result or confirmed background removal for this invocation.
+    Confirmed(&'frame crate::frame_routing::ClaudeConfirmedEnd),
     /// A new start superseded the run. Its earlier terminal update may supply the outcome.
     Replaced(Option<ClaudeHelperOutcome>),
 }
@@ -191,15 +193,16 @@ pub(crate) fn read_claude_helper_end(
         trigger: Some(StopTrigger::TokenLimit),
     };
     let (outcome, detail) = match end {
-        ClaudeHelperEnd::Notification(task) => match task.status()? {
-            "completed" => (Some(ClaudeHelperOutcome::Completed), None),
-            "failed" => (
-                Some(ClaudeHelperOutcome::Failed),
-                task.summary().and_then(read_provider_words),
-            ),
-            "stopped" => (Some(ClaudeHelperOutcome::Stopped), None),
-            _ => return None,
-        },
+        ClaudeHelperEnd::Notification(task) => {
+            let outcome = ClaudeHelperOutcome::notification(task.status()?)?;
+            let detail = if outcome == ClaudeHelperOutcome::Failed {
+                task.summary().and_then(read_provider_words)
+            } else {
+                None
+            };
+            (Some(outcome), detail)
+        }
+        ClaudeHelperEnd::Confirmed(end) => (Some(end.outcome), None),
         ClaudeHelperEnd::Replaced(outcome) => (outcome, None),
     };
     let entry = match outcome {
@@ -232,10 +235,12 @@ pub(crate) fn read_claude_helper_end(
                 trigger: None,
             },
             // A killed task alone supplies no evidence of an interruption to continue.
-            ClaudeHelperEnd::Replaced(_) => RunStateEntry::Stopped {
-                intended_close: None,
-                trigger: None,
-            },
+            ClaudeHelperEnd::Confirmed(_) | ClaudeHelperEnd::Replaced(_) => {
+                RunStateEntry::Stopped {
+                    intended_close: None,
+                    trigger: None,
+                }
+            }
         },
         Some(ClaudeHelperOutcome::Failed) | None => {
             if outcome.is_none() {

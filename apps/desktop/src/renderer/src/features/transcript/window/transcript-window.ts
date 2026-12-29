@@ -12,7 +12,7 @@
 
 import type { UserMessageSentPayload } from "@ai-sidekicks/contracts/run/queue";
 import type { ReadStretches } from "../runs/read-stretches.js";
-import { hasToolBody } from "../rows/kind.js";
+import { classifyTranscriptRow, hasToolBody } from "../rows/kind.js";
 import { canOpenCommand } from "#renderer/store/session/commands.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type {
@@ -38,9 +38,11 @@ import {
 import { overrideKey } from "#renderer/store/session/events/approval-flow-projection.js";
 import {
   ChildRunIndex,
+  queuedHelperHandle,
   type ChildRunEntry,
   type HandoffEntry,
 } from "../dispatches/child-run-entries.js";
+import { launchChildOf, launchRowsOf, type DispatchScope } from "../dispatches/launches.js";
 import { TranscriptRowProjector } from "../projection/rows.js";
 import { RunGroupIndex, type RunEntitiesByRunId, type RunGroup } from "../runs/groups.js";
 import {
@@ -112,6 +114,7 @@ export class TranscriptWindowDerivation {
   #transcript: readonly ProjectedSessionEvent[] = [];
   #runEntities: RunEntitiesByRunId | undefined;
   #messageContext: SystemMessageContext | undefined;
+  #dispatchScope: DispatchScope | undefined;
   /** The row each held event was last published as, kept across whole derivations. */
   readonly #rowByEvent = new WeakMap<ProjectedSessionEvent, ProjectedTranscriptRow>();
   /** The last window published, and the indexes it was published from. */
@@ -125,29 +128,40 @@ export class TranscriptWindowDerivation {
     transcript: readonly ProjectedSessionEvent[],
     runEntities: RunEntitiesByRunId,
     messageContext: SystemMessageContext,
+    dispatchScope?: DispatchScope,
   ): TranscriptWindowModel {
     const held = this.#held;
     const isSameRunEntities = runEntities === this.#runEntities;
     this.#runEntities = runEntities;
     const contextChanged = messageContext !== this.#messageContext;
     const appended =
-      held === undefined || contextChanged
+      held === undefined || contextChanged || dispatchScope !== this.#dispatchScope
         ? undefined
         : transcript === this.#transcript
           ? []
           : appendedStretchOf(this.#transcript, transcript);
     this.#transcript = transcript;
     this.#messageContext = messageContext;
+    this.#dispatchScope = dispatchScope;
     if (
       held === undefined ||
       appended === undefined ||
       appended.some(
-        ({ kind }) => kind === "agent.turn.interrupted" || kind === "session.exchange.ended",
+        (event) =>
+          event.kind === "agent.turn.interrupted" ||
+          event.kind === "session.exchange.ended" ||
+          (dispatchScope !== undefined && launchChildOf(event, dispatchScope) !== undefined),
       )
     ) {
-      const accumulation = new WindowAccumulation(this.#rowByEvent, runEntities);
+      const accumulation = new WindowAccumulation(this.#rowByEvent, runEntities, dispatchScope);
       this.#held = {
-        model: accumulation.admitWholeLog(transcript, held?.model, messageContext, contextChanged),
+        model: accumulation.admitWholeLog(
+          transcript,
+          held?.model,
+          messageContext,
+          contextChanged,
+          runEntities,
+        ),
         accumulation,
       };
       return this.#held.model;
@@ -171,8 +185,14 @@ export function deriveTranscriptWindow(
   transcript: readonly ProjectedSessionEvent[],
   runEntities: RunEntitiesByRunId,
   messageContext: SystemMessageContext,
+  dispatchScope?: DispatchScope,
 ): TranscriptWindowModel {
-  return new TranscriptWindowDerivation().derive(transcript, runEntities, messageContext);
+  return new TranscriptWindowDerivation().derive(
+    transcript,
+    runEntities,
+    messageContext,
+    dispatchScope,
+  );
 }
 
 /**
@@ -180,6 +200,8 @@ export function deriveTranscriptWindow(
  * serves a log until the store does anything but append to it.
  */
 class WindowAccumulation {
+  readonly #dispatchScope: DispatchScope | undefined;
+  readonly #childRuns: Set<string>;
   readonly #projector: TranscriptRowProjector;
   readonly #rows = new PublishedKeyedList<ProjectedTranscriptRow, ProjectedTranscriptRow>(
     (row) => row.id,
@@ -226,7 +248,10 @@ class WindowAccumulation {
   public constructor(
     rowByEvent: WeakMap<ProjectedSessionEvent, ProjectedTranscriptRow>,
     runEntities: RunEntitiesByRunId,
+    dispatchScope: DispatchScope | undefined,
   ) {
+    this.#dispatchScope = dispatchScope;
+    this.#childRuns = new Set(dispatchScope?.childRuns);
     this.#projector = new TranscriptRowProjector(rowByEvent);
     this.#runGroupIndex = new RunGroupIndex(runEntities);
   }
@@ -241,6 +266,7 @@ class WindowAccumulation {
     previous: TranscriptWindowModel | undefined,
     messageContext: SystemMessageContext,
     contextChanged: boolean,
+    runEntities: RunEntitiesByRunId,
   ): TranscriptWindowModel {
     const previousIdentityByKey = new Map(
       (previous?.viewportRows ?? []).map((identity) => [identity.key, identity]),
@@ -256,8 +282,12 @@ class WindowAccumulation {
       this.#runGroupIndex.followPrevious(previous);
     }
     const { rows } = this.#projector.project(transcript, retain);
+    const launchRows = this.#dispatchScope && launchRowsOf(transcript, this.#dispatchScope);
     this.#classifier.readInterruptions(rows);
-    for (const projected of rows) {
+    for (const source of rows) {
+      const dispatchChildRunId = launchRows?.get(source.id);
+      const projected =
+        dispatchChildRunId === undefined ? source : retain({ ...source, dispatchChildRunId });
       // Find and the feed reuse a row's reading by identity. A resolved agent, name or folder
       // can change the words of a held message or make a notice visible for the first time.
       const row =
@@ -266,7 +296,7 @@ class WindowAccumulation {
           (contextChanged && this.#classifier.recognizes(projected)))
           ? { ...projected }
           : projected;
-      this.#admitRow(row, messageContext, previous?.rowsByKey.get(row.id));
+      this.#admitRow(row, messageContext, runEntities, previous?.rowsByKey.get(row.id));
       admittedRows.push(row);
     }
     if (previous !== undefined) {
@@ -318,7 +348,9 @@ class WindowAccumulation {
     }
     for (const row of batch.rows) {
       this.#viewportRows ??= [...previous.viewportRows];
-      this.#viewportRows.push(identityOf(row, this.#admitRow(row, messageContext), undefined));
+      this.#viewportRows.push(
+        identityOf(row, this.#admitRow(row, messageContext, runEntities), undefined),
+      );
     }
     return this.#publish(previous);
   }
@@ -338,6 +370,7 @@ class WindowAccumulation {
   #admitRow(
     projected: ProjectedTranscriptRow,
     messageContext: SystemMessageContext,
+    runEntities: RunEntitiesByRunId,
     previous?: ProjectedTranscriptRow,
   ): string | undefined {
     this.#pairQuestion(projected);
@@ -350,6 +383,24 @@ class WindowAccumulation {
       row = { ...row, toolStatusAmbiguous: previous.toolStatusAmbiguous };
     if (previous?.hasSessionOpening && !row.hasSessionOpening)
       row = { ...row, hasSessionOpening: true };
+    if (row.kind === "run" && this.#childRuns.size > 0) {
+      // A native helper can acquire a new run when steered. Its immutable handle still
+      // identifies the earlier turns on a page that starts after the run was queued.
+      const handle =
+        runEntities[row.runId]?.runFacts?.providerChildHandle ?? queuedHelperHandle(row);
+      if (handle !== undefined && this.#dispatchScope?.helperHandles.has(handle))
+        this.#childRuns.add(row.runId);
+      if (this.#childRuns.has(row.runId)) {
+        const kind = classifyTranscriptRow(row)?.kind;
+        if (
+          kind === "tool-call" ||
+          kind === "thinking" ||
+          kind === "agent-message" ||
+          kind === "user-message"
+        )
+          row = { ...row, isChildBody: true };
+      }
+    }
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.

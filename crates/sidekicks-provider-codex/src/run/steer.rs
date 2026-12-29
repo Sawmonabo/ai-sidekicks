@@ -48,6 +48,8 @@ use crate::thread::settings::CodexInputContext;
 use crate::thread::view::read_steered_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
 
+pub(crate) mod helper;
+
 /// Codex takes steers between steps. The queue holds the next turn and handles priority.
 pub(crate) const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
     hands_at: HandMoment::AtToolBoundary,
@@ -84,6 +86,7 @@ impl From<Vec<UserInput>> for CodexInput<CodexSteerInput> {
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
     source: CodexMessageSource,
+    helper: Option<Box<helper::HelperSteer>>,
     additional_context: Option<CodexInputContext>,
     recipient: Box<dyn Fn(&BridgeGrant) -> bool + Send + Sync>,
     /// Recheck the held answer's original payer after the preceding send.
@@ -219,6 +222,7 @@ pub(crate) fn register_codex_steer_on_turn(
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
         source: CodexMessageSource::of(record),
+        helper: None,
         additional_context: record.input_context(&thread_id),
         recipient: Box::new(record.bridge_recipient()),
         held: None,
@@ -405,9 +409,8 @@ fn withdraw_registration(
 }
 
 /// Takes back a steer Codex did not take, on the session's task: it is no longer waited for on
-/// its turn, so no interrupt lists it as canceled. A turn left having taken no steer keeps no
-/// entry, since a turn of a helper's conversation, which takes none, has no end that would let it
-/// go.
+/// its turn, so no interrupt lists it as canceled. A helper opening keeps
+/// its own receipt even if the last steer is withdrawn.
 pub(crate) fn withdraw_codex_steer(
     record: &mut CodexSessionRecord,
     turn_id: &str,
@@ -428,14 +431,46 @@ pub(crate) fn withdraw_codex_steer(
 /// is its run's own; the app's note carries none of them and lets no hold go.
 pub(crate) fn take_echoed_codex_steer(
     record: &mut CodexSessionRecord,
+    thread_id: &str,
     turn_id: &str,
     client_message_id: &str,
 ) -> Option<(QueueItemId, CodexSteerContent)> {
     let echoed = QueueItemId::new(client_message_id).ok()?;
-    let content = record
-        .unechoed_steers_by_turn_id
-        .get_mut(turn_id)?
-        .take_echoed(echoed)?;
+    let helper = record
+        .delivery
+        .child_run_by_thread_id
+        .get(thread_id)
+        .filter(|child| child.hook_turn_id.as_deref() == Some(turn_id))
+        .and_then(|child| child.admission.as_ref())
+        .map(|live| live.run_id);
+    if let Some(run) = helper
+        && record
+            .helper_openings
+            .get(&run)
+            .is_some_and(|(item, _)| *item == echoed)
+    {
+        let (_, send) = record.helper_openings.remove(&run)?;
+        // The queue may have recorded an unanswered start already. Its
+        // dispatch still identifies this late receipt after the hand retires.
+        return send
+            .send(())
+            .is_err()
+            .then_some((echoed, CodexSteerContent::Helper(run)));
+    }
+    let pending = record.unechoed_steers_by_turn_id.get_mut(turn_id)?;
+    let steer = pending
+        .steers
+        .iter()
+        .find(|steer| steer.message_id == echoed)?;
+    let matches = match steer.content {
+        CodexSteerContent::Helper(run) => Some(run) == helper,
+        CodexSteerContent::HelperMoveNote => true,
+        _ => thread_id == record.thread_id,
+    };
+    if !matches {
+        return None;
+    }
+    let content = pending.take_echoed(echoed)?;
     match content {
         CodexSteerContent::Message
         | CodexSteerContent::Build
@@ -444,7 +479,9 @@ pub(crate) fn take_echoed_codex_steer(
         | CodexSteerContent::Correction => {
             record.held_continuation_turn_ids.remove(turn_id);
         }
-        CodexSteerContent::HelperMoveNote | CodexSteerContent::DeliveryNote => {}
+        CodexSteerContent::Helper(_)
+        | CodexSteerContent::HelperMoveNote
+        | CodexSteerContent::DeliveryNote => {}
     }
     Some((echoed, content))
 }
@@ -512,7 +549,9 @@ pub(crate) fn take_blocked_codex_steers(
             let _unheard = receipt.send(NoteReceipt::Refused);
         }
         match steer.content {
-            CodexSteerContent::Message | CodexSteerContent::Build => {
+            CodexSteerContent::Helper(_)
+            | CodexSteerContent::Message
+            | CodexSteerContent::Build => {
                 refused.push((steer.message_id, read_provider_words(words)));
             }
             CodexSteerContent::HeldAnswer => {}
@@ -624,7 +663,14 @@ async fn send_codex_steer(
             acknowledged_turn_id: Some(turn),
         });
     }
+    let _payer = match &send.helper {
+        Some(helper) => Some(helper.prepare(&send, inbound).await?),
+        None => None,
+    };
     let verify = || {
+        if let Some(helper) = &send.helper {
+            helper.verify(&send, inbound)?;
+        }
         if input.grants.iter().all(&send.recipient) {
             Ok(())
         } else {
@@ -633,7 +679,7 @@ async fn send_codex_steer(
             })
         }
     };
-    let reply = if input.grants.is_empty() {
+    let reply = if input.grants.is_empty() && send.helper.is_none() {
         send.connection.request(TURN_STEER_METHOD, &params).await
     } else {
         crate::transport::connection::CodexRequests::checked(&send.connection, &verify)

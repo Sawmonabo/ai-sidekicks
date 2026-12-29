@@ -11,10 +11,9 @@
 //! hold's release. A paused run continued in a session no process of this daemon holds since its
 //! restart has the session opened first, as its first admission would. A paused run continued
 //! while the restart still holds its session's lead, a helper beneath it or the lead itself, keeps
-//! its messages for the lead's continue, which carries them as that run's words and has them
-//! delivered with it once the provider took it.
+//! its messages reserved. The lead receives only its own input. Helpers retain their messages
+//! for a separate hand to the actual recipient once the provider resumes.
 
-use std::collections::HashMap;
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -29,7 +28,7 @@ use sidekicks_provider::port::run_pause::{
     ContinuedMessages, ContinuedMessagesError, ContinuedRead, SessionOpening,
 };
 use sidekicks_session::driver_resolution::read_run_driver;
-use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, RecordedQueueItemState};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -41,7 +40,7 @@ use crate::delivery::state::{
     HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
 };
 use crate::delivery::{DeliveryError, QueueDelivery, needs_speed_opening, reordered_of};
-use crate::provider_session::held_run_continue::{HeldContinueMessages, KeptMessages, KeptWords};
+use crate::provider_session::held_run_continue::{HeldContinueMessages, KeptInput, KeptMessages};
 use crate::read;
 use crate::recorder::QueueRecordError;
 
@@ -333,60 +332,58 @@ impl QueueDelivery {
         Ok(())
     }
 
-    /// The words the messages continues kept in `session_id` while no provider process held it
-    /// make, by the run each was kept for, with their ids, as a held lead's continue carries them.
-    /// Fails as a read or the files' lookup fails.
-    pub(crate) async fn kept_words(
+    /// Only the lead's own messages can accompany its restart. Reserve the
+    /// helpers' ids without resolving their words or attachments for the lead.
+    pub(crate) async fn kept_input(
         &self,
         session_id: SessionId,
-    ) -> Result<HashMap<RunId, KeptWords>, Box<dyn Error + Send + Sync>> {
-        // A hand an unanswered resume kept while a process ran may be taken already, so its
-        // provider's record settles it instead.
-        let kept: Vec<(QueueItemId, RunId)> = self
-            .lock_state()
-            .hands()
-            .filter(|(_, handed)| is_kept_without_process(handed))
-            .map(|(item_id, handed)| (*item_id, handed.run_id))
-            .collect();
-        let mut by_run: HashMap<RunId, Vec<QueueItemRecord>> = HashMap::new();
-        for (item_id, run_id) in kept {
-            if let Some(item) = read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await?
+        lead_run_id: RunId,
+    ) -> Result<KeptInput, Box<dyn Error + Send + Sync>> {
+        let mut kept = KeptInput::default();
+        for (&id, hand) in self.lock_state().hands() {
+            if hand.session_id == session_id && is_kept_without_process(hand) {
+                kept.reservations.entry(hand.run_id).or_default().push(id);
+            }
+        }
+        let Some(ids) = kept.reservations.remove(&lead_run_id) else {
+            return Ok(kept);
+        };
+        let mut items = Vec::new();
+        for id in ids {
+            if let Some(item) = read::item::<DeliveryError>(&self.shared.deps.pool, id).await?
                 && item.session_id == session_id
+                && item.target_run_id == Some(lead_run_id)
+                && item.child_handle.is_none()
                 && item.state == RecordedQueueItemState::Queued
             {
-                by_run.entry(run_id).or_default().push(item);
+                items.push(item);
             }
         }
-        let attachments = &*self.shared.deps.attachments;
-        let mut words = HashMap::new();
-        for (run_id, mut items) in by_run {
-            items.sort_by_key(|item| item.position);
-            // Each message's words then a line naming each file's path, joined by a blank line.
-            let mut texts = Vec::new();
-            for item in &items {
-                let Some(message) = item.body.as_message() else {
-                    continue;
-                };
-                let files = resolve_message_attachments(
-                    attachments,
-                    &session_id,
-                    &message.attachment_ids(),
-                )
-                .await?;
-                texts.push(compose_message_text(
-                    message.provider_words().as_str(),
-                    &files,
-                ));
-            }
-            words.insert(
-                run_id,
-                KeptWords {
-                    message_ids: items.iter().map(|item| item.id).collect(),
-                    words: texts.join("\n\n"),
-                },
-            );
+        items.sort_by_key(|item| item.position);
+        let mut texts = Vec::new();
+        for item in items {
+            let Some(message) = item.body.as_message() else {
+                continue;
+            };
+            let files = resolve_message_attachments(
+                &*self.shared.deps.attachments,
+                &session_id,
+                &message.attachment_ids(),
+            )
+            .await?;
+            texts.push(compose_message_text(
+                message.provider_words().as_str(),
+                &files,
+            ));
+            kept.reservations
+                .entry(lead_run_id)
+                .or_default()
+                .push(item.id);
         }
-        Ok(words)
+        if !texts.is_empty() {
+            kept.lead_words = Some(texts.join("\n\n"));
+        }
+        Ok(kept)
     }
 
     /// Forgets the hands of the messages a continue of `run_id` kept while no provider process held
@@ -397,11 +394,40 @@ impl QueueDelivery {
             .retain_hands(|handed| handed.run_id != run_id || !is_kept_without_process(handed));
     }
 
+    /// Only physical inputs left by the previous process need a history check.
+    /// A live hand or a held continuation keeps ownership of its own receipt.
+    pub async fn helper_dispatches_after_restart(
+        &self,
+        session: SessionId,
+        run: RunId,
+    ) -> Result<Vec<QueueItemRecord>, DeliveryError> {
+        let mut writes = self
+            .shared
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let queue = QueueItemReader::new(reader);
+                let mut dispatched = Vec::new();
+                for item in queue.public_waiting_for_run(&run)? {
+                    if item.child_handle.is_some()
+                        && item.body.as_message().is_some()
+                        && queue.dispatch(session, item.id)?.provider_id.is_some()
+                    {
+                        dispatched.push(item);
+                    }
+                }
+                Ok::<_, DeliveryError>(dispatched)
+            })
+            .await?;
+        let held = self.held_continue_messages(session);
+        writes.retain(|item| !self.is_handed(&item.id) && !held.contains(&item.id));
+        Ok(writes)
+    }
+
     /// Admits into `run_id` each of `taken` still waiting, the provider's own record of the run's
     /// conversation holding it after the daemon's restart, or a held lead's continue carrying it as
-    /// a continued run's words, so no hand sends it again; one no longer waiting is left as it
-    /// stands. Called by a resume's ingress for each lead run the resume named, and by a relaunch
-    /// for each run whose words its continue carried, before the resumed binding is recorded,
+    /// that lead's own words, so no hand sends it again. Called by a resume's ingress for
+    /// each lead run and by a restart before a helper's original binding can change,
     /// under the session's transition lock alone. Fails at the first read or record that fails,
     /// the admissions before it kept.
     pub async fn admit_taken_after_restart(
@@ -509,6 +535,18 @@ impl KeptMessages for QueueDelivery {
         message_ids: Vec<QueueItemId>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         Box::pin(async move { Ok(self.admit_taken_after_restart(run_id, &message_ids).await?) })
+    }
+
+    fn release_helper(&self, run_id: RunId, message_ids: &[QueueItemId]) {
+        let mut state = self.lock_state();
+        for id in message_ids {
+            if state
+                .hand_of(id)
+                .is_some_and(|hand| hand.run_id == run_id && is_kept_without_process(hand))
+            {
+                state.forget_hand(id);
+            }
+        }
     }
 }
 
@@ -714,8 +752,7 @@ impl ContinuedMessages for QueueDelivery {
         })
     }
 }
-// Whether `handed` is a message a continue kept while no provider process held its session: its
-// words go with the held lead's continue.
+// A message reserved without a process has never crossed the provider boundary.
 fn is_kept_without_process(handed: &HandedMessage) -> bool {
     handed.receipt.is_none()
         && matches!(handed.route, HandRoute::Continue { is_kept: true, .. })

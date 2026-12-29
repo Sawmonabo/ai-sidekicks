@@ -1,6 +1,6 @@
 //! Hands a live run the messages waiting for it, each under its own queue item id, as its driver
 //! says its provider takes them: at once, the provider holding each to its own next step, or at
-//! the turn's next tool boundary, the daemon holding them until then. A message sent while the run
+//! the turn's next tool boundary, the daemon holding them until then. A lead message sent while the run
 //! waits on the person's input goes as the next turn instead, except while the provider holds a
 //! credits choice, which the message settles: handed during the turn marked for after it where the
 //! driver says its provider keeps such a message out of the turn and runs it next, ahead of a turn
@@ -45,6 +45,7 @@ use sidekicks_provider::driver::run_control::{
 use sidekicks_provider::process_identity::{ProviderProcessIdentity, ProviderProcessIds};
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::queue_store::{QueueItemOutcome, QueueItemReader, QueueItemRecord};
+use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::read::{RunRead, RunStateReader, read_run_through, safe_run_version};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
@@ -78,7 +79,6 @@ mod state;
 pub mod test_fixture;
 mod withdraw;
 
-pub(crate) use self::bridge::check_followup;
 pub(crate) use self::interrupt::InterruptHoldRelease;
 pub(crate) use self::lead_hand::{LeadHand, needs_speed_opening};
 use self::lead_hand::{after_turn_hands, now_and_reviews_behind_turn};
@@ -139,8 +139,7 @@ pub(crate) struct QueueDeliveryDeps {
     /// The provider sessions, which open the session of a paused run being continued; held weakly,
     /// since their resumed runs' settle holds this delivery.
     pub(crate) provider_sessions: Weak<ProviderSessions>,
-    /// Binds a kept message's files to their stored copies, for the words a continued helper's
-    /// messages make.
+    /// Resolve the stored files of a lead's kept messages when it continues.
     pub(crate) attachments: Arc<dyn AttachmentResolver>,
 }
 
@@ -168,6 +167,9 @@ pub enum DeliveryError {
     /// provider.
     #[error("the run's provider driver could not be found")]
     Driver(#[from] LiveRunDriverError),
+    /// The logs could not establish which conversation took this input.
+    #[error(transparent)]
+    Agent(#[from] RunAgentReadError),
     /// A message's outcome was not recorded.
     #[error("a queued message's outcome was not recorded")]
     Record(#[from] QueueRecordError),
@@ -213,13 +215,10 @@ impl QueueDelivery {
         );
     }
 
-    /// Takes `item`, just sent, into the live run `run_id`: kept for the next turn while the run
-    /// waits on input with no credits choice held and its provider takes a next turn's message
-    /// only at the turn's end, no hand sends `item` for after the turn, as one that sets what only
-    /// a turn it opens reads, or an earlier message waits kept for that turn, so `item` never goes
-    /// ahead of it; else handed as [`QueueDelivery::hand_waiting`] does; left
-    /// waiting while an undo or a compaction holds the session's lead. Called under `hold`; fails
-    /// as that does.
+    /// Offer the new item to its target under the session hold. While the lead
+    /// waits for input, keep a message for its next turn if the driver cannot
+    /// take it yet or it follows another kept message. A child waiting on a
+    /// question can still take its queued steers when its own run resumes.
     pub(crate) async fn accept_send(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -242,7 +241,7 @@ impl QueueDelivery {
             run_id,
         )
         .await?;
-        if run.state == RunState::WaitingForInput {
+        if item.goes_to_lead() && run.state == RunState::WaitingForInput {
             let is_kept_for_next_turn = match driver.message_handing().hands_next_turn_at {
                 NextTurnHandMoment::AtTurnEnd => true,
                 NextTurnHandMoment::DuringTurn => {
@@ -335,7 +334,7 @@ impl QueueDelivery {
         // Both hands join the chain under one hold of the state, so the priority hand's end, a
         // steer whose turn ended among them, cannot free the message for the rest's hand to send.
         let (waiting, mut state) = self.waiting_to_hand(run.as_ref(), run_id, handing).await?;
-        if !run.is_some_and(|run| accepts_steer(run.state))
+        if !run.is_some_and(|run| state.accepts_hand(run_id, run.state, &first.item))
             || state.holds_followers(run_id)
             || state.hand_of(&first.item.id).is_some()
             || state.is_hand_stopped_by_interrupt(run_id, SteerRank::Priority)
@@ -629,6 +628,11 @@ impl QueueDelivery {
         })
     }
 
+    /// Receipt collectors must release their waits before the queue drains.
+    pub(crate) fn shutdown_signal(&self) -> CancellationToken {
+        self.shared.stopping.child_token()
+    }
+
     /// Marks the delivery stopping, so [`QueueDelivery::wait`] answers once no task of its own
     /// runs; a task started after still counts.
     pub(crate) fn close(&self) {
@@ -690,12 +694,15 @@ impl QueueDelivery {
             return Ok((Vec::new(), self.lock_state()));
         };
         let rank = self.lock_state().hand_rank(run.state, run_id, handing);
-        // The helper's driver holds each steer until that helper's own tool hook runs.
+        // Child routes can accept steers before their lead's next tool boundary.
         if rank.is_none() && !matches!(handing.hands_at, HandMoment::AtToolBoundary) {
             return Ok((Vec::new(), self.lock_state()));
         }
         let (lead_waiting, state) = self.lead_waiting_under_lock(run_id).await?;
-        let rank = if lead_waiting.iter().any(|item| !item.goes_to_lead()) {
+        let rank = if let Some(child) = lead_waiting.iter().find(|item| !item.goes_to_lead()) {
+            if !state.accepts_hand(run_id, run.state, child) {
+                return Ok((Vec::new(), state));
+            }
             state.hand_rank(
                 run.state,
                 run_id,

@@ -74,7 +74,7 @@ export class ChangingRowIndex {
   }
 
   // Takes the window's rows up: the new ones when the rows only grew at their end, else all of
-  // them again. A row projected again with its type and payload is the same tool call or question.
+  // them again. A newly resolved dispatch can replace a tool card without changing its payload.
   #follow(rows: readonly ProjectedTranscriptRow[]): void {
     const growth = rowGrowthOf(this.#rows, rows);
     const isGrowth =
@@ -85,6 +85,7 @@ export class ChangingRowIndex {
         return (
           previousRow.type === nextRow.type &&
           previousRow.payload === nextRow.payload &&
+          classifyTranscriptRow(previousRow)?.kind === classifyTranscriptRow(nextRow)?.kind &&
           !(previousRow.toolResult && !nextRow.toolResult)
         );
       });

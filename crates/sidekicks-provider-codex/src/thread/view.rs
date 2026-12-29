@@ -2,10 +2,8 @@
 //! the permission profile a start, resume or fork runs under, the instruction files and folder it
 //! names, the turn a turn request names, and the `thread/read` of a thread's name, preview,
 //! source, status, folder, whether it takes direct input and, for a helper, its nickname, role and
-//! model, and of where it keeps its rollout file. A thread takes no direct input when Codex says
-//! so in `canAcceptDirectInput`, or, where the reply carries no answer, when it is a multi-agent
-//! v2 helper, whose spawn names the path of its task; a helper whose spawn names none was started
-//! by the older multi-agent tools.
+//! model, and of where it keeps its rollout file. Loaded direct-input helpers
+//! need Codex's explicit permission. Cold replies can omit that capability.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -223,10 +221,22 @@ pub(crate) struct CodexThreadReading {
     /// A loaded model's current effort. Native null represents the model default.
     pub(crate) reasoning_effort: Option<RequestedEffort>,
     /// Whether Codex takes direct input to the thread, an approval of a reviewer's block among it:
-    /// its `canAcceptDirectInput`, else `false` only for a multi-agent v2 helper.
+    /// a loaded helper needs an explicit grant, a cold V1 helper can be resumed first.
     pub(crate) can_accept_direct_input: bool,
     /// The multi-agent tools a helper was started with; `V1` for a thread no v2 spawn started.
     pub(crate) multi_agent_version: CodexMultiAgentVersion,
+}
+
+impl CodexThreadReading {
+    /// A live direct-input helper must still be in the selected phase on this
+    /// exact thread. The provider reports V2 and V3 as ineligible.
+    pub(crate) fn accepts_helper_input(&self, id: &str, status: CodexThreadStatus) -> bool {
+        self.id.as_deref() == Some(id)
+            && self.status == Some(status)
+            && self.can_accept_direct_input
+            && self.multi_agent_version == CodexMultiAgentVersion::V1
+            && self.spawned_by.is_some()
+    }
 }
 
 // A turn, read by its id.
@@ -263,6 +273,9 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
     let ephemeral = thread
         .ephemeral
         .and_then(|ephemeral| serde_json::from_str::<bool>(ephemeral.get()).ok());
+    let status = thread
+        .status
+        .and_then(|status| read_codex_object::<CodexThreadStatus>(status.get()));
     Some(CodexThreadReading {
         daybreak_enabled: thread
             .daybreak_enabled
@@ -287,9 +300,7 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         is_typed_in_terminal: source.as_ref().and_then(Value::as_str)
             == Some(THREAD_TERMINAL_SOURCE)
             && ephemeral == Some(false),
-        status: thread
-            .status
-            .and_then(|status| read_codex_object::<CodexThreadStatus>(status.get())),
+        status,
         folder: thread.cwd.and_then(|cwd| read_codex_given_text(&cwd)),
         agent_nickname: thread
             .agent_nickname
@@ -303,7 +314,13 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         can_accept_direct_input: thread
             .can_accept_direct_input
             .and_then(|answer| serde_json::from_str::<bool>(answer.get()).ok())
-            .unwrap_or(!is_v2_spawn),
+            .unwrap_or(
+                !is_v2_spawn
+                    && !matches!(
+                        status,
+                        Some(CodexThreadStatus::Idle | CodexThreadStatus::Active)
+                    ),
+            ),
         multi_agent_version: if is_v2_spawn {
             CodexMultiAgentVersion::V2
         } else {

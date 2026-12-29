@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_provider::thread_frame_router::{
     ChildThreadAnnouncement, ThreadFrameFamilyClass, ThreadScopedFrameCapability,
 };
@@ -46,6 +47,18 @@ pub(crate) enum ClaudeHelperOutcome {
     Stopped,
 }
 
+impl ClaudeHelperOutcome {
+    /// Only a recognized notification status can close the helper and its delivery route.
+    pub(crate) fn notification(status: &str) -> Option<Self> {
+        match status {
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
 /// One Claude helper lifecycle signal, as the driver core read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeSubagentLifecycleSignal {
@@ -65,6 +78,10 @@ pub(crate) struct ClaudeSubagentLifecycleSignal {
     pub(crate) parent_task_id: Option<String>,
     /// The role Claude Code started the helper as, its `subagent_type`; `None` on a stop.
     pub(crate) subagent_type: Option<String>,
+    /// Claude Code's short task description, separate from the full instructions.
+    pub(crate) task: Option<MessageContent>,
+    /// The start's own prompt when the opening hook has no instructions.
+    pub(crate) prompt: Option<MessageContent>,
     /// Whether a start runs in the background, as its `is_backgrounded` says: `Some(false)` in the
     /// foreground, where Claude Code answers the helper-tool call only once the helper finished,
     /// and `None` where the frame says neither.
@@ -427,7 +444,7 @@ pub(crate) fn compose_claude_wire_frame_kind<'frame>(
 /// id member, so the helper's id is the child thread's id; `is_registered_helper` answers whether
 /// the router still holds a helper, since a parent that ended or is untracked reads as no parent.
 pub(crate) fn normalize_claude_subagent_lifecycle(
-    lifecycle_signal: ClaudeSubagentLifecycleSignal,
+    lifecycle_signal: &ClaudeSubagentLifecycleSignal,
     session_thread_id: &str,
     was_registered: bool,
     is_registered_helper: impl Fn(&str) -> bool,
@@ -441,12 +458,16 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
         parent_tool_use_id,
         parent_task_id,
         subagent_type: _,
+        task: _,
+        prompt: _,
         is_backgrounded,
     } = lifecycle_signal;
     let (event_type, announcement) = match signal {
         ClaudeSubagentSignal::SubagentStart => {
             let declared_parent_thread_id = parent_task_id
-                .filter(|parent| parent != &subagent_id && is_registered_helper(parent))
+                .as_ref()
+                .filter(|parent| *parent != subagent_id && is_registered_helper(parent))
+                .cloned()
                 .or_else(|| {
                     (parent_tool_use_id.is_some() || was_registered)
                         .then(|| session_thread_id.to_owned())
@@ -459,7 +480,7 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
                     subagent_id: Some(subagent_id.clone()),
                     waiting_call_id: parent_tool_use_id
                         .clone()
-                        .filter(|_| is_backgrounded == Some(false)),
+                        .filter(|_| *is_backgrounded == Some(false)),
                 }),
             )
         }
@@ -468,8 +489,8 @@ pub(crate) fn normalize_claude_subagent_lifecycle(
     ClaudeSubagentLifecycleNormalization {
         category: event_type.category(),
         event_type,
-        subagent_id,
-        parent_tool_use_id,
+        subagent_id: subagent_id.clone(),
+        parent_tool_use_id: parent_tool_use_id.clone(),
         announcement,
     }
 }

@@ -143,6 +143,32 @@ pub(crate) async fn run_codex_session_call(
     match call {
         CodexSessionCall::RegisterSteer {
             run_id,
+            target:
+                Some(CodexSteerTarget::Helper {
+                    route,
+                    pauses,
+                    held: paused,
+                }),
+            held: None,
+            message_id,
+            content: crate::session::state::CodexSteerContent::Message,
+            reply,
+        } => {
+            let registered = crate::run::steer::helper::register(
+                task,
+                dependencies,
+                run_id,
+                *route,
+                pauses,
+                paused,
+                message_id,
+            );
+            if let Err(Ok(send)) = reply.send(registered) {
+                withdraw_codex_steer(task.record, &send.turn_id, message_id);
+            }
+        }
+        CodexSessionCall::RegisterSteer {
+            run_id,
             target,
             held,
             message_id,
@@ -153,6 +179,10 @@ pub(crate) async fn run_codex_session_call(
             // even if another steer is still waiting for its answer.
             let expected_turn_id = match target {
                 Some(CodexSteerTarget::Turn(turn)) => Some(turn),
+                Some(CodexSteerTarget::Helper { .. }) => {
+                    let _unheard = reply.send(Err(SteerTurnEndedError { run_id }.into()));
+                    return routed;
+                }
                 Some(CodexSteerTarget::Caller(expected)) => {
                     if let Err(error) = super::peer_delivery::CallerChanged::check(
                         expected,
@@ -425,14 +455,15 @@ pub(crate) async fn run_codex_session_call(
             let resumed = match task.record.service.connection() {
                 Ok(connection)
                     if matches!(&source,
-                        CodexHelperReopen::Approval { root, account, connection: selected, .. }
+                        CodexHelperReopen::Direct { root, account, connection: selected, .. }
                         if root != &task.record.thread_id
                             || account != &task.record.provider_account_id
                             || !Arc::ptr_eq(selected, &connection)
                     ) =>
                 {
                     Err(CodexError::Transport {
-                        detail: "The conversation changed before the approval.".to_owned(),
+                        detail: "The conversation changed before the message could be sent."
+                            .to_owned(),
                         cause: None,
                     })
                 }
@@ -444,7 +475,7 @@ pub(crate) async fn run_codex_session_call(
                             &thread_id,
                             TurnItemsView::NotLoaded,
                             match &source {
-                                CodexHelperReopen::Approval { .. } => ReopenTarget::ApprovedHelper(
+                                CodexHelperReopen::Direct { .. } => ReopenTarget::DirectHelper(
                                     dependencies.runs.run_routes.helper_tree(),
                                 ),
                                 CodexHelperReopen::Restored { role } => {
@@ -456,10 +487,10 @@ pub(crate) async fn run_codex_session_call(
                 }
                 Err(error) => Err(error),
             };
-            if let (Ok(reopened), CodexHelperReopen::Approval { parent, .. }) = (&resumed, source) {
+            if let (Ok(reopened), CodexHelperReopen::Direct { parent, .. }) = (&resumed, source) {
                 routed = task
                     .routing
-                    .restore_approved_helper(task.record, dependencies, thread_id, parent, reopened)
+                    .restore_direct_helper(task.record, dependencies, thread_id, parent, reopened)
                     .await;
             }
             let _unheard = reply.send(resumed);

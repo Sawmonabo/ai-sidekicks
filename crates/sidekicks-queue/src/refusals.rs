@@ -29,7 +29,11 @@ pub(crate) enum UnreturnedReason {
 /// A child conversation that cannot carry a new message on this computer or provider.
 pub(crate) fn conversation_unavailable(reason: AgentChildRunControlRefusedReason) -> DomainError {
     DomainError::new(
-        "This Sidekick’s conversation is unavailable here",
+        if reason == AgentChildRunControlRefusedReason::DirectInputUnavailable {
+            "This provider can’t take a direct message for this Sidekick right now."
+        } else {
+            "This Sidekick’s conversation is unavailable here"
+        },
         RefusalCode::AgentChildRunControlRefused,
     )
     .with_detail(AgentChildRunControlRefusedDetails { reason })

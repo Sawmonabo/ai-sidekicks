@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::McpToolName;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusIngestResult;
@@ -168,6 +169,15 @@ pub(crate) struct ClaudeMcpTool {
 /// Every MCP call by its wire id, including calls whose identity is missing or ambiguous.
 pub(crate) type ClaudeMcpToolCalls = HashMap<String, Option<ClaudeMcpTool>>;
 
+/// Native totals for a helper's progress display. These are never usage deltas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeHelperCounts {
+    /// All tokens the provider reports for this task.
+    pub(crate) tokens: SafeInt<0>,
+    /// Tool uses the provider reports for the same task.
+    pub(crate) tools: SafeInt<0>,
+}
+
 /// Native task observations that can identify a helper or its current run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeHelperTaskRuns {
@@ -175,13 +185,17 @@ pub(crate) enum ClaudeHelperTaskRuns {
     Event {
         /// The stable native task id.
         task_id: String,
+        /// The call named on this event, absent on some native updates.
+        call_id: Option<String>,
         /// The run of that task, where numbered.
         run_id: Option<String>,
         /// A terminal status observed in a task update.
         terminal: Option<ClaudeHelperOutcome>,
+        /// A running or paused status supersedes a prior terminal patch.
+        clears_terminal: bool,
     },
     /// A list can carry updates for several helpers alongside unrelated tasks.
-    Listed(Vec<(String, Option<String>)>),
+    Listed(HashMap<String, Option<String>>),
 }
 
 /// How Claude Code dropped a message it was sent without starting it: `discarded` for one still
@@ -243,6 +257,8 @@ pub(crate) struct ClaudeInboundFrameObservation {
     pub(crate) answered_call_ids: Vec<String>,
     /// The helper named by a single successful Agent result reporting completion.
     pub(crate) completed_helper_id: Option<String>,
+    /// A task event's or a completed Agent result's two cumulative counters.
+    pub(crate) helper_counts: Option<ClaudeHelperCounts>,
     /// The `SendMessage` calls an `assistant` frame makes.
     pub(crate) message_call_ids: Vec<String>,
     /// The calls of MCP servers an `assistant` frame makes.

@@ -11,7 +11,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::run::delivery::{
-    ChildRunSubagent, HelperApproval, InboundOutcome, LateEventAbsorbReason, RunMarker,
+    ChildRunSubagent, DirectHelperInput, InboundOutcome, LateEventAbsorbReason, RunMarker,
 };
 use sidekicks_provider::run::state_entry::RunStateReport;
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
@@ -38,7 +38,7 @@ pub(super) enum RunWork {
     ChildRun {
         parent_run_id: RunId,
         subagent: ChildRunSubagent,
-        approval: Option<Box<HelperApproval>>,
+        direct: Option<Box<DirectHelperInput>>,
     },
     ParentCorrected {
         child_run_id: RunId,
@@ -157,13 +157,13 @@ impl RunInboundDispatch {
             RunWork::ChildRun {
                 parent_run_id,
                 subagent,
-                approval,
+                direct,
             } => {
                 let delivery = self.lock_epochs().hold_delivery(&binding.id)?;
-                let started = match approval {
-                    Some(approval) => {
+                let started = match direct {
+                    Some(direct) => {
                         self.engine
-                            .start_approved_helper(binding, parent_run_id, subagent, *approval)
+                            .start_direct_helper(binding, parent_run_id, subagent, *direct)
                             .await?
                     }
                     None => {

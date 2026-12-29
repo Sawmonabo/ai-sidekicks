@@ -98,24 +98,36 @@ fn require_one_fact_per_named_run(
     Ok(())
 }
 
-/// Holds an expansion to its own run: a row attributed to another run would render as this run's
-/// activity. A `general` row carries no run and rides as context, and a child of this run is
-/// drawn as a child: its summarized row, which names this run as its parent.
+/// Validate the rows against the requested run and the earlier runs of that same helper on this
+/// page. A general row has no run. A summarized child belongs under its parent.
 fn require_entries_to_belong_to_run(
     run_id: &RunId,
+    earlier: &[RunId],
     entries: &[TranscriptReadRow],
 ) -> garde::Result {
-    let is_own_child_row = |entry: &TranscriptReadRow| {
-        entry
-            .child_run_summary()
-            .is_some_and(|summary| summary.parent_run_id == *run_id)
-    };
-    if entries.iter().any(|entry| {
-        entry.run_id().is_some_and(|named| named != run_id) && !is_own_child_row(entry)
-    }) {
+    let own: HashSet<_> = earlier.iter().collect();
+    if own.len() != earlier.len() || own.contains(run_id) {
+        return Err(garde::Error::new("an expansion names a run twice"));
+    }
+    let mut named = HashSet::new();
+    for entry in entries {
+        let Some(id) = entry.run_id() else { continue };
+        let owner = if id == run_id || own.contains(id) {
+            id
+        } else if let Some(child) = entry.child_run_summary()
+            && (&child.parent_run_id == run_id || own.contains(&child.parent_run_id))
+        {
+            &child.parent_run_id
+        } else {
+            return Err(garde::Error::new(
+                "a child-run expansion contains a row from another conversation",
+            ));
+        };
+        named.insert(owner);
+    }
+    if !own.is_subset(&named) {
         return Err(garde::Error::new(
-            "a child-run expansion carries only that run's rows and its children's summarized \
-             rows, and an entry names another run",
+            "an expansion names an earlier run with no rows",
         ));
     }
     Ok(())
@@ -416,8 +428,8 @@ pub enum TranscriptReasoningReadResponse {
     Unavailable(#[garde(dive)] ReasoningSurfaceUnavailable),
 }
 
-/// Expands one summarized child-run row into its own rows, continuing from `afterCursor` when the
-/// previous expansion did not reach the end.
+/// Expands a child conversation through the requested run, including earlier runs on the same
+/// provider helper. Continue from `afterCursor` when the previous expansion did not reach the end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -434,11 +446,20 @@ pub struct TranscriptChildRunExpandRequest {
     pub after_cursor: Option<EventCursor>,
 }
 
-/// Holds an expansion's rows to the page budget, to sequence order and to its own run.
-fn require_expansion_rows(run_id: &RunId, entries: &[TranscriptReadRow]) -> garde::Result {
-    fits_one_page(&entries, &())?;
+/// Earlier runs actually represented on an expansion page, at most one per row.
+pub type EarlierRunIds = BoundedVec<RunId, 0, TRANSCRIPT_READ_LIMIT_MAX>;
+
+/// Holds an expansion's rows to the page budget, sequence order and the child's conversation.
+fn require_expansion_rows(
+    run_id: &RunId,
+    earlier: &[RunId],
+    entries: &[TranscriptReadRow],
+) -> garde::Result {
+    let earlier_bytes = json_utf8_byte_length(&earlier)
+        .map_err(|_unquoted| garde::Error::new("the earlier run ids do not serialize as JSON"))?;
+    fits_budget(&entries, PAGE_MAX_BYTES.saturating_sub(earlier_bytes))?;
     require_nondecreasing_sequence(entries, |entry| entry.sequence().get())?;
-    require_entries_to_belong_to_run(run_id, entries)
+    require_entries_to_belong_to_run(run_id, earlier, entries)
 }
 
 /// Declares one arm of the child-run expansion, the members both arms share written once.
@@ -465,20 +486,29 @@ macro_rules! child_run_expand_arm {
             pub parent_run_id: RunId,
             /// The child's state.
             pub state: RunState,
-            /// The run's rows, oldest first, each with its body.
+            /// Earlier own runs of this provider helper represented on this page.
+            #[schemars(extend("uniqueItems" = true))]
+            pub earlier_run_ids: EarlierRunIds,
+            /// The child's rows, oldest first, each with its body and original attribution.
             #[garde(dive)]
             #[garde(custom(|entries: &ReadEntries<0>, (): &()| {
-                require_expansion_rows(&self.run_id, entries.as_slice())
+                require_expansion_rows(&self.run_id, self.earlier_run_ids.as_slice(), entries.as_slice())
             }))]
             #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES, "not" = { "contains": {
                 "type": "object",
-                "properties": { "runId": { "not": { "const": { "$data": "3/runId" } } } },
+                "properties": { "runId": { "not": { "anyOf": [
+                    { "const": { "$data": "3/runId" } },
+                    { "enum": { "$data": "3/earlierRunIds" } }
+                ] } } },
                 "required": ["runId"],
                 "not": {
                     "type": "object",
                     "properties": { "childRunSummary": {
                         "type": "object",
-                        "properties": { "parentRunId": { "const": { "$data": "4/runId" } } },
+                        "properties": { "parentRunId": { "anyOf": [
+                            { "const": { "$data": "4/runId" } },
+                            { "enum": { "$data": "4/earlierRunIds" } }
+                        ] } },
                         "required": ["parentRunId"],
                     } },
                     "required": ["childRunSummary"],

@@ -77,6 +77,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   const sessionId = props.models.sessionId;
   const [selectedId, setSelectedId] = useState<string>();
   const previouslyShown = useRef<ChildRunLink | undefined>(undefined);
+  const steerFocus = useRef<string | undefined>(undefined);
   const selected = props.context?.entity;
   const open = useCallback(
     (link?: ChildRunLink) => {
@@ -197,6 +198,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     body = (
       <ChildRunView
         key={shown.link.childRunId}
+        steerFocus={steerFocus}
         context={props.context}
         parentStore={props.models.subject.sessionStore}
         disclosure={disclosure}

@@ -61,6 +61,32 @@ pub(super) fn invalid_tree() -> ForkError {
     refused("The session’s Sidekick history is incomplete or inconsistent")
 }
 
+// Every helper reference must keep the same carrier, own run and provider identity.
+fn helper_reference(event: &SessionEvent) -> Option<(RunId, RunId, &ProviderId, &SubagentId)> {
+    if let SessionEvent::AgentSubagentStarted(helper)
+    | SessionEvent::AgentSubagentCompleted(helper)
+    | SessionEvent::AgentSubagentStopped(helper)
+    | SessionEvent::AgentSubagentBackgrounded(helper)
+    | SessionEvent::AgentSubagentForegrounded(helper) = event
+    {
+        Some((
+            helper.run_id,
+            helper.child_run_id?,
+            &helper.provider,
+            &helper.subagent_id,
+        ))
+    } else if let SessionEvent::AgentSubagentProgress(helper) = event {
+        Some((
+            helper.run_id,
+            helper.child_run_id,
+            &helper.provider,
+            &helper.subagent_id,
+        ))
+    } else {
+        None
+    }
+}
+
 impl CopiedRuns {
     pub(in crate::create) fn record_lead(
         &mut self,
@@ -261,24 +287,17 @@ impl CopiedRuns {
         let gap = || refused("The session has a gap in its run history");
         if let SessionEvent::AgentRunQueued(queued) = event {
             self.queue(queued)?;
-        } else if let SessionEvent::AgentSubagentStarted(helper)
-        | SessionEvent::AgentSubagentCompleted(helper)
-        | SessionEvent::AgentSubagentStopped(helper)
-        | SessionEvent::AgentSubagentBackgrounded(helper)
-        | SessionEvent::AgentSubagentForegrounded(helper) = event
-            && let Some(child) = helper.child_run_id
-        {
+        } else if let Some((carrier, child, provider, id)) = helper_reference(event) {
             // A late event such as a stop can still name the parent that carried
             // this child before a correction. Neither run needs to be live.
-            let carrier = Some(helper.run_id);
-            let (provider, id) = self
+            let (expected_provider, expected_id) = self
                 .entries
                 .get(&child)
-                .filter(|run| run.parent == carrier || run.previous_parent == carrier)
+                .filter(|run| run.parent == Some(carrier) || run.previous_parent == Some(carrier))
                 .and_then(|run| run.child.as_ref())
                 .and_then(|handle| self.children.get(handle))
                 .ok_or_else(invalid_tree)?;
-            if provider != &helper.provider || id != &helper.subagent_id {
+            if provider != expected_provider || id != expected_id {
                 return Err(invalid_tree());
             }
         } else if let SessionEvent::AgentRunParentCorrected(change) = event {

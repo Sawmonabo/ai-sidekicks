@@ -7,7 +7,9 @@
 //! frames are untrusted, so each member is read leniently.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 
+use lru::LruCache;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::declared_variants::{ProviderBlock, RunAgentOutputPayload};
@@ -26,6 +28,7 @@ use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::DESCRIPTOR;
 use crate::delivery::messages::{ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow};
@@ -190,6 +193,25 @@ pub(crate) struct ClaudeStreamedBlocks {
     unfinished_blocks_by_message: HashMap<String, BTreeSet<u64>>,
     // The key of the block each assistant frame of the open turn finished, by the frame's uuid.
     block_key_by_message_uuid: HashMap<String, ClaudeStreamedBlockKey>,
+    // A background helper can outlive a lead turn.
+    forwarded: Option<Box<ForwardedBlocks>>,
+}
+
+// Claude Code forwards whole helper blocks. Sibling frames share a response id but
+// have distinct UUIDs. Keep only recent positions, never the text itself.
+struct ForwardedBlocks {
+    seen: LruCache<(RunId, Uuid), ()>,
+    positions: LruCache<(RunId, FreeFormText<EVENT_FIELD_MAX_LEN>), u64>,
+}
+
+impl Default for ForwardedBlocks {
+    fn default() -> Self {
+        const RECENT: NonZeroUsize = NonZeroUsize::new(256).expect("256 is nonzero");
+        Self {
+            seen: LruCache::new(RECENT),
+            positions: LruCache::new(RECENT),
+        }
+    }
 }
 
 impl ClaudeStreamedResponses {
@@ -281,6 +303,7 @@ impl ClaudeStreamedBlocks {
             prose_rows: HashMap::new(),
             unfinished_blocks_by_message: HashMap::new(),
             block_key_by_message_uuid: HashMap::new(),
+            forwarded: None,
         }
     }
 
@@ -360,6 +383,46 @@ impl ClaudeStreamedBlocks {
     pub(crate) fn due(&mut self, now: Instant) -> Vec<ClaudeStreamedPiece> {
         let pieces = self.text.due(now);
         self.rows_of(pieces)
+    }
+
+    /// Place forwarded blocks on the bound helper run. Tool rows have their own
+    /// opening and settlement checks even when a frame repeats.
+    pub(super) fn finish_helper(
+        &mut self,
+        run: RunId,
+        frame: &ClaudeMessageFrame,
+        mut rows: Vec<ClaudeMessageRow>,
+    ) -> Vec<ClaudeMessageRow> {
+        let forwarded = self.forwarded.get_or_insert_default();
+        if frame.is_replay()
+            || frame
+                .uuid()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|uuid| forwarded.seen.put((run, uuid), ()).is_some())
+        {
+            rows.retain(|row| {
+                !matches!(
+                    row.row,
+                    ClaudeRow::Thinking(_)
+                        | ClaudeRow::Late(LateAppendableRow::AgentMessageSent(_))
+                )
+            });
+            return rows;
+        }
+        let Some(message_id) = frame
+            .provider_message_id()
+            .and_then(|id| FreeFormText::new(id.to_owned()).ok())
+        else {
+            return rows;
+        };
+        let carried = forwarded
+            .positions
+            .get_or_insert_mut((run, message_id), || 0);
+        let offset = *carried;
+        *carried += frame.block_count();
+        rows.into_iter()
+            .map(|row| stamp_block(row, offset, 1))
+            .collect()
     }
 
     /// Finishes, with an assistant frame's text or thinking `rows`, the block it was streamed as:

@@ -9,16 +9,15 @@ use std::sync::Arc;
 
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, read_message_words};
+use sidekicks_contracts::run::queue::QueueItemDeliveryFailureCause;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
-use sidekicks_session::agent_tree::store::read_node;
 use sidekicks_session::queue_store::{
-    CurrentLeadRun, QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord,
+    CurrentLeadRun, QueueItemOutcome, QueueItemReader, QueueItemRecord,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::pause::RunPauseError;
@@ -27,7 +26,6 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::{MovedLeftovers, QueueRunLifecycle, log_failure};
-use crate::admission::agent::{HelperParent, helper_followup};
 use crate::admission::next_lead_run::NextLeadRun;
 use crate::delivery::run_end::{failed_delivery, outcome_companions};
 use crate::error::QueueError;
@@ -36,7 +34,6 @@ use crate::recorder::{QueueRecordError, RetargetRun, session_agent_queued};
 
 enum ChildOpening {
     Continue,
-    ForwardToInterrupted,
     NewRun,
 }
 
@@ -177,7 +174,7 @@ impl QueueRunLifecycle {
             }
             delivery.end_run(session_id, run_id);
             self.deps.admission.settle_opening(run_id).await?;
-            let mut waiting: Vec<_> = read::public_waiting::<QueueError>(&self.deps.pool, run_id)
+            let waiting: Vec<_> = read::public_waiting::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .into_iter()
                 .filter(|item| !item.goes_to_lead())
@@ -192,17 +189,17 @@ impl QueueRunLifecycle {
             {
                 return Ok(());
             }
-            let token_stop = !waiting.is_empty()
-                && run.state == RunState::Stopped
-                && self
-                    .deps
-                    .admission
-                    .end_trigger(session_id, run_id, SessionEventType::AgentRunStopped)
-                    .await?
-                    .as_deref()
-                    == Some("tokenLimit");
             let mut continuation_error = None;
             if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
+                let token_stop = !waiting.is_empty()
+                    && run.state == RunState::Stopped
+                    && self
+                        .deps
+                        .admission
+                        .end_trigger(session_id, run_id, SessionEventType::AgentRunStopped)
+                        .await?
+                        .as_deref()
+                        == Some("tokenLimit");
                 self.deps.admission.close_child(run_id).await?;
                 if !waiting.is_empty() && (token_stop || run.state == RunState::Interrupted) {
                     let opening = if token_stop {
@@ -232,22 +229,7 @@ impl QueueRunLifecycle {
                 }
                 continuation_error = Some(error);
             }
-            if continuation_error.is_none()
-                && !waiting.is_empty()
-                && run.reached_by == Some(ChildRunProvenance::ProviderSubagent)
-                && (token_stop
-                    || (run.state == RunState::Interrupted
-                        && self
-                            .deps
-                            .admission
-                            .interrupt_trigger(session_id, run_id)
-                            .await?
-                            .as_deref()
-                            == Some("spendLimit")))
-                && self.forward_waiting(hold, run_id, &mut waiting).await?
-            {
-                return Ok(());
-            }
+            // A lost hook leaves the message undelivered on the same child.
             let outcome = match &continuation_error {
                 Some(error) => {
                     failed_delivery(QueueItemDeliveryFailureCause::ContinueFailed, Some(error))
@@ -368,17 +350,6 @@ impl QueueRunLifecycle {
         }
         let next = match opening {
             ChildOpening::Continue => run_id,
-            ChildOpening::ForwardToInterrupted => {
-                self.deps
-                    .recorder
-                    .record_retarget(
-                        RetargetRun::InterruptedChild(run_id),
-                        waiting,
-                        &WireInstant::now(),
-                    )
-                    .await?;
-                run_id
-            }
             ChildOpening::NewRun => {
                 self.next_child_run(session_id, run_id, parent, waiting)
                     .await?
@@ -424,137 +395,6 @@ impl QueueRunLifecycle {
             .record_next_run(queued, waiting, &WireInstant::now())
             .await?;
         Ok(next)
-    }
-
-    // Preserve both queue position and transcript identity when the helper lost its turn.
-    async fn forward_waiting(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-        run_id: RunId,
-        waiting: &mut Vec<QueueItemRecord>,
-    ) -> Result<bool, QueueError> {
-        // Only the person's input may ask the parent to wake a helper.
-        // A peer's message must never move to another conversation.
-        for item in waiting.iter().filter(|item| {
-            item.body
-                .as_message()
-                .is_some_and(|body| body.agent_message.is_some())
-        }) {
-            self.deps.delivery.forget(&[item.id]);
-            self.deps
-                .recorder
-                .record_outcome(
-                    item,
-                    failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
-                    &WireInstant::now(),
-                )
-                .await?;
-        }
-        waiting.retain(|item| {
-            item.body
-                .as_message()
-                .is_none_or(|body| body.agent_message.is_none())
-        });
-        if waiting.is_empty() {
-            return Ok(true);
-        }
-        let session_id = *hold.key();
-        let Some(handle) = waiting[0].child_handle.clone() else {
-            return Ok(false);
-        };
-        let (node, current) = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>((
-                    read_node(reader, &handle)?,
-                    QueueItemReader::new(reader).read_current_lead_run(&session_id)?,
-                ))
-            })
-            .await?;
-        let Some(node) = node.filter(|node| node.own_run_id == run_id) else {
-            return Ok(false);
-        };
-        let admission = &self.deps.admission;
-        let Some((owner, driver)) = admission.helper_parent(&node).await? else {
-            return Ok(false);
-        };
-        let mut followups = waiting.clone();
-        for item in &mut followups {
-            let QueueItemBody::Message(message) = &mut item.body else {
-                return Ok(false);
-            };
-            let Some(words) = read_message_words(&message.content) else {
-                return Ok(false);
-            };
-            message.followup = Some(Box::new(helper_followup(
-                driver.as_ref(),
-                &node,
-                &words,
-                &owner,
-            )));
-        }
-        match owner {
-            HelperParent::Lead(_) => {}
-            HelperParent::Agent {
-                run_id,
-                state,
-                can_continue,
-                ..
-            } => {
-                if state.is_terminal() {
-                    let parent = self
-                        .deps
-                        .pool
-                        .read(ReadLength::Short, move |reader| {
-                            Ok::<_, QueueError>(
-                                RunStateReader::new(reader)
-                                    .read_run_parentage(&run_id)?
-                                    .and_then(|run| run.parent_run_id),
-                            )
-                        })
-                        .await?;
-                    let Some(parent) = parent else {
-                        return Ok(false);
-                    };
-                    let opening = if state == RunState::Interrupted && can_continue {
-                        ChildOpening::ForwardToInterrupted
-                    } else {
-                        ChildOpening::NewRun
-                    };
-                    self.restart_child(hold, run_id, parent, &followups, opening)
-                        .await?;
-                } else {
-                    self.deps
-                        .recorder
-                        .record_retarget(RetargetRun::Live(run_id), &followups, &WireInstant::now())
-                        .await?;
-                    self.hand_waiting(hold, run_id).await?;
-                }
-                return Ok(true);
-            }
-        }
-        if let Some(current) = current.filter(|lead| !lead.state.is_final()) {
-            let target = if current.state == RunState::Interrupted {
-                RetargetRun::Interrupted(current.run_id)
-            } else {
-                RetargetRun::Live(current.run_id)
-            };
-            self.deps
-                .recorder
-                .record_retarget(target, &followups, &WireInstant::now())
-                .await?;
-            if current.state == RunState::Interrupted {
-                self.continue_interrupted_run(hold, current.run_id).await?;
-            } else {
-                self.hand_waiting(hold, current.run_id).await?;
-            }
-        } else if let NextLeadRun::Queued(next) =
-            admission.queue_next_lead_run(hold, &followups).await?
-        {
-            admission.start(session_id, next);
-        }
-        Ok(true)
     }
 
     // The ended run's leftovers go to the run before it resting interrupted again, else a next

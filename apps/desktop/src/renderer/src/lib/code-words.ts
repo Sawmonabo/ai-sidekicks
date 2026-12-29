@@ -34,6 +34,10 @@ import { SESSION_TAG_LIMIT_REACHED_CODE } from "@ai-sidekicks/contracts/session/
 import type { ScratchSessionFailure } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionAutoMemoryFailure } from "@ai-sidekicks/contracts/session/inspector";
 import {
+  AGENT_CHILD_RUN_CONTROL_REFUSED_CODE,
+  type AgentChildRunControlRefusedReason,
+} from "@ai-sidekicks/contracts/run/children";
+import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
   type AgentQueueItemChangeRefusedReason,
 } from "@ai-sidekicks/contracts/run/queue";
@@ -144,6 +148,12 @@ const RESOLUTION_CAUSES: Readonly<
   providerUnsupported: "Provider unavailable",
 };
 
+const CHILD_CONTROL_CAUSES: Readonly<Record<AgentChildRunControlRefusedReason, string>> = {
+  childEnded: "This Sidekick has stopped",
+  providerRefused: "The provider declined the request",
+  directInputUnavailable: "This Sidekick can’t receive direct messages right now",
+};
+
 const SESSION_CHANGE_FAILURES: Readonly<
   Record<SessionAutoMemoryFailure | ScratchSessionFailure, string>
 > = {
@@ -180,6 +190,8 @@ export function ruleFailureAct(reason: string | undefined): string {
  * A cause with a plain label, for a short action failure that omits unfamiliar causes.
  */
 export function knownRefusalCause(code: string, reason?: string): string | undefined {
+  if (code === AGENT_CHILD_RUN_CONTROL_REFUSED_CODE && reason !== undefined)
+    return readFrozenRecord(CHILD_CONTROL_CAUSES, reason);
   if (
     code === AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE &&
     reason === ("notDelivered" satisfies AgentQueueItemChangeRefusedReason)

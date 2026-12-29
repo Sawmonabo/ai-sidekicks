@@ -127,6 +127,7 @@ session_event_types! {
         AgentToolCallCompleted = "agent.toolCall.completed",
         AgentToolCallFailed = "agent.toolCall.failed",
         AgentSubagentStarted = "agent.subagent.started",
+        AgentSubagentProgress = "agent.subagent.progress",
         AgentSubagentCompleted = "agent.subagent.completed",
         AgentSubagentStopped = "agent.subagent.stopped",
         AgentSubagentBackgrounded = "agent.subagent.backgrounded",

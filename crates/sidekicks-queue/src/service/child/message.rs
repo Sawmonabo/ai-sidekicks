@@ -8,6 +8,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::discussion::{Discussion, Participant, resolve_discussion};
 use sidekicks_session::agents::entry::compose_agent_entry;
@@ -47,7 +48,7 @@ impl RunQueue {
             return false;
         };
         !matches!(target.participant, Participant::Native(_))
-            || (!driver.needs_helper_followup(target.run_id)
+            || (driver.can_steer_helper(target.run_id, OutboundTextOrigin::SystemNarration)
                 && (!target.state.is_terminal()
                     || (target.state == RunState::Interrupted
                         && driver.has_held_helper(target.run_id))))
@@ -134,7 +135,6 @@ impl RunQueue {
                         previous: run_id,
                         discussion: Some(target),
                         release: None,
-                        helper: None,
                         replaces: None,
                     }),
                 )
@@ -252,7 +252,6 @@ fn discussion_item(target: &Discussion, key: SendKey, content: MessageContent) -
         target.route.recipient.clone(),
         content,
         key,
-        None,
         None,
     );
     if let QueueItemBody::Message(body) = &mut item.body {

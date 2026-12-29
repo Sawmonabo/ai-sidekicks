@@ -205,7 +205,7 @@ pub(crate) struct ClaudeToolServerTasks {
 /// A message can repeat or answer only the openings held for its own thread.
 pub(crate) struct ClaudeHeldCalls<'a> {
     held: &'a mut HashMap<String, ClaudeHeldCall>,
-    pub(super) helper_id: Option<&'a str>,
+    helper_id: Option<&'a str>,
 }
 
 impl ClaudeToolServerTasks {

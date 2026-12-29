@@ -1,14 +1,36 @@
 //! The physical write a provider can echo, including one retry of an absent write.
 
+use std::sync::LazyLock;
+
 use rusqlite::types::Value;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_store::database::session_scope::SessionScopedSql;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::optional_text_column;
 
 use super::QueueItemReader;
+use crate::run::read::{SessionRun, session_run_of_row};
+
+// A provider's terminal event can commit before the queue records its echo.
+// The pending physical write owns the lookup regardless of the run's state.
+static PENDING_HELPER_DISPATCHES: LazyLock<SessionScopedSql> = LazyLock::new(|| {
+    SessionScopedSql::new("queue_items.session_id", |scope| {
+        format!(
+            "SELECT DISTINCT runs.run_id, runs.session_id
+             FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
+               AND runs.session_id = queue_items.session_id
+             WHERE queue_items.state = '{}' AND queue_items.child_handle IS NOT NULL
+               AND queue_items.provider_message_id IS NOT NULL
+               AND runs.reached_by = '{}' {scope}",
+            <&'static str>::from(QueueItemState::Queued),
+            <&'static str>::from(ChildRunProvenance::ProviderSubagent),
+        )
+    })
+});
 
 /// A queue item can be unsent, sent once, or retried under its original physical id.
 #[derive(Clone, Copy)]
@@ -20,6 +42,15 @@ pub struct Dispatch {
 }
 
 impl QueueItemReader<'_> {
+    /// The native helper runs with a physical write still awaiting a receipt,
+    /// across the startup listing or in one session after a projection rebuild.
+    pub fn pending_helper_dispatches(
+        &self,
+        session: Option<&SessionId>,
+    ) -> rusqlite::Result<Vec<SessionRun>> {
+        PENDING_HELPER_DISPATCHES.query(self.reader, session, session_run_of_row)
+    }
+
     /// The last write, or a row with no id for a message still held locally.
     pub fn dispatch(&self, session_id: SessionId, item: QueueItemId) -> rusqlite::Result<Dispatch> {
         self.reader.prepare_cached(

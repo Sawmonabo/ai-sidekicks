@@ -81,6 +81,7 @@ export function SteerBoxHarness(props: {
   );
   return (
     <SteerBox
+      canSteer
       bridge={bridge}
       heldDraft={heldDraft}
       sessionStore={sessionStore}

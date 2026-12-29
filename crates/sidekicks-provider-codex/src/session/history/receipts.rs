@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::MessageDispatch;
@@ -83,9 +84,14 @@ fn note_digest(item: &RawValue) -> Option<String> {
 /// Fails on a provider read that found no receipts before the error.
 pub(crate) async fn find_codex_receipts(
     connection: &CodexAppServerConnection,
-    thread: &str,
+    lead: &str,
+    helper: Option<&SubagentId>,
     writes: &[MessageDispatch],
 ) -> Result<TakenMessages, CodexError> {
+    let thread = helper.map_or(lead, SubagentId::as_str);
+    if helper.is_some() && thread == lead {
+        return Ok(TakenMessages::from_record(writes, |_| false, false));
+    }
     let mut sought: HashMap<_, _> = writes
         .iter()
         .map(|write| (write.provider_id.to_string(), None))
@@ -101,7 +107,9 @@ pub(crate) async fn find_codex_receipts(
     Ok(TakenMessages::from_record(
         writes,
         |id| sought.get(id).is_some_and(Option::is_some),
-        complete,
+        // A direct input may have reached the helper before its client id
+        // was recorded. Even a complete history cannot authorize replay.
+        complete && helper.is_none(),
     ))
 }
 

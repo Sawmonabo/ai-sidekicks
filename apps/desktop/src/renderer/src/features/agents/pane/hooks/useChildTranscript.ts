@@ -33,6 +33,7 @@ export function useChildTranscript(
   isLatestRun: boolean,
 ): { readonly sessionStore: SessionStore; readonly liveStart: string | undefined } {
   const { childHandle, childRunId } = child;
+  const isNative = child.kind === "providerChild";
   // Like a page, the stream files agent-only reports with the newest run of that agent.
   const agentId = isLatestRun && child.kind === "run" ? child.agentId : undefined;
   const { readPage } = disclosure;
@@ -64,11 +65,24 @@ export function useChildTranscript(
   }, [page, parent, readPage, childRunId]);
 
   useLayoutEffect(() => {
+    const ownRuns = new Set([childRunId, ...page.earlierRunIds]);
     const belongs = (event: ProjectedSessionEvent): boolean => {
       const returned = payloadOf(event, "agent.queueItem.handedBack");
-      if (returned) return returned.childHandle === childHandle && returned.runId === childRunId;
-      if (event.runStamp?.runId === childRunId) return true;
-      if (payloadOf(event, "agent.run.queued")?.parentRunId === childRunId) return true;
+      if (returned)
+        return (
+          returned.childHandle === childHandle &&
+          returned.runId !== undefined &&
+          ownRuns.has(returned.runId)
+        );
+      const start = payloadOf(event, "agent.run.queued");
+      if (isNative && start?.providerChild?.childHandle === childHandle) ownRuns.add(start.runId);
+      if (event.runStamp && ownRuns.has(event.runStamp.runId)) return true;
+      // Only a creation or correction can place a nested child here. The stream
+      // also sends summaries with its private messages and tool calls.
+      const parentId = start
+        ? (event.childRunSummary?.parentRunId ?? start.parentRunId)
+        : payloadOf(event, "agent.run.parentCorrected")?.parentRunId;
+      if (parentId !== undefined && ownRuns.has(parentId)) return true;
       if (event.runStamp !== undefined || agentId === undefined) return false;
       if (event.payload?.["agentId"] !== agentId) return false;
       if (event.kind === "session.goal.updated" || event.kind === "session.goal.cleared") {
@@ -152,7 +166,7 @@ export function useChildTranscript(
         update(state, state.lastAdmittedEvents, catchUp);
       }
     });
-  }, [parent, store, childRunId, childHandle, agentId, page, readPage]);
+  }, [parent, store, childRunId, childHandle, isNative, agentId, page, readPage]);
   // A failed first page can still open a finished child's live document. Require the full
   // stretch, from its own creation through the reported end, within the held window.
   const mayUseLive = page.status === "expand-failed" && page.entries.length === 0;

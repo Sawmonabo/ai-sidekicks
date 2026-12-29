@@ -180,6 +180,7 @@ export function useTranscriptFeedWindows(
   const {
     logWindow,
     childLinks,
+    dispatchScope,
     waitingTail,
     handBackLabels,
     waitingRowByKey,
@@ -545,6 +546,7 @@ export function useTranscriptFeedWindows(
         placeSentMessages(events),
         runEntities,
         messageContext,
+        dispatchScope,
       );
       return {
         unfurledWindow: waitingTailJoin.join(derivedWindow, waitingTail),
@@ -570,6 +572,7 @@ export function useTranscriptFeedWindows(
       placeSentMessages,
       runEntities,
       messageContext,
+      dispatchScope,
       runWindowInputs,
       runCallWindows,
       drawsBody,

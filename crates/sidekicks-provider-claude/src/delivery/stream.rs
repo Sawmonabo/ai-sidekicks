@@ -152,11 +152,16 @@ impl ClaudeDeliveryStream {
         {
             report_engine_failure(session, "the settled output speed", &*error);
         }
+        if let Some((helper, counts)) = routed.helper_progress {
+            self.helper_progress(session, helper, counts, &frame.observation.frame_kind)
+                .await;
+        }
         for emission in routed.helper_lifecycle {
             self.deliver_helper_lifecycle(
                 session,
                 turn_at_read.lead.clone(),
                 frame.observation.subagent_lifecycle.as_ref(),
+                routed.confirmed_ends.get(&emission.subagent_id),
                 emission,
             )
             .await;

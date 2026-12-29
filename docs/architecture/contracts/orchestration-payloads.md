@@ -40,14 +40,12 @@ interface AgentRunCreateResponse {
   parentRunId?: RunId;
 }
 
-// AgentChildRunLinkList — wire: agent.childRunLink.list. A read OF the daemon's parent-to-child
-// index (the paragraph after the registry below), for the WHOLE session: every child at every
-// depth, whether it has a run of its own (an agent the bridge's `agent_run` started, linked by
-// its own `runs` row's one `parent_run_id`, so a child appears under exactly one parent; D-013-3)
-// or is a provider's own helper inside its parent's run. The pane's list, the transcript's
-// child rows and each child's own view all read this one source; the screen reads it again on
-// agent.subagent.started, agent.subagent.completed, agent.run.queued, agent.run.rejected and each
-// run state change.
+// agent.childRunLink.list reads the whole session tree at every depth. A bridge or workflow
+// child has a link for its run. A provider helper has one link per handle, pointing at its
+// newest own run. Its carrying run can itself be a child.
+// The pane, transcript and child view share this projection. Refresh it on run, queue, parent,
+// binding and helper changes, including agent.subagent.progress, and on tool, usage, cost,
+// effort and turn reports. A rejected create or a change to readable history also refreshes it.
 // `rejectedCreates` is event-folded at read time from the session's `agent.run.rejected` events:
 // zero-residue refusals (I-013-7) leave no run/queue/link row, so the fold is the only data path
 // that lets the child-run view surface refusal records (events-canonical projection, the budget
@@ -60,29 +58,32 @@ interface AgentChildRunLinkListRequest {
 // in and the handle the index minted for it. The per-agent spend and the child controls key on it.
 type AgentTreeMember =
   | { kind: "agent"; agentId: AgentId }
-  | { kind: "providerChild"; runId: RunId; childHandle: string };
-// What a child's row and head draw. A provider's own helper takes its model from its newest usage
-// row, then the nearest node in its lineage, then its parent's binding, and its effort from its node,
-// then its parent's binding; its name and ask from its first start, which its driver reads from the
-// provider's own start of it. Tool calls, activity, end, result and failure are the child's own run's
-// (a helper's newest own run's). Whether it waits on an approval is its link's state.
+  | { kind: "providerChild"; runId: RunId; childHandle: ChildHandle };
+// The pane and transcript show the agent's name or role and the short task when available.
+// A provider nickname belongs in the hover detail. Open the child to read its full ask,
+// falling back to the task when no ask was recorded. The link's state says if approval is due.
+// A helper's model and effort use its own reports and start settings, then the nearest
+// available parent values. Activity, results, failures and counts belong to its newest own run.
 interface ChildRunHead {
+  stopTrigger?: "tokenLimit" | "stopAll" | "daemonStop" | "messagesRemoved" | "turnTaken";
   providerName: ProviderId;
-  canSteer: boolean; // false after a provider has stopped this helper for good
-  agentName: string | null; // a run's agent's name, or for a helper the role its provider started it in as the provider wrote it (`general-purpose`, `explorer`), never its nickname; null where neither is stored
-  nickname?: string; // the nickname a provider gave its helper (Codex's `Euler`); absent on a run and where the provider named none
-  ask: string | null; // the ask it was dispatched with, whole: a run's first admitted send, or for a send of files alone its `firstWords`, a helper's start's prompt, or for a Codex helper spawned through the v2 tool, whose start carries no ask, the task name it was spawned under in words (`fix_parser` reads `Fix parser`)
+  canSteer: boolean; // conversation eligibility. The driver checks direct input again at send time.
+  agentName: string | null; // the agent's name or the helper's provider role, such as explorer
+  nickname?: string; // a provider's nickname for its helper, such as Euler
+  ask: string | null; // the opening instruction, a file-only send's firstWords or the helper's recorded ask
+  task: string | null; // the first short description the provider supplied for this helper
   modelId: string;
   effort?: string; // one word from the one effort ladder
-  toolCount: number; // the tool calls it made
-  tokens: number;
-  spendUsdMicros: number; // integer micro-dollars, the same fold as the per-agent spend on session.budget.read
+  // All three fields are required. A measured zero stays zero. Missing evidence reads null.
+  toolCount: number | null;
+  tokens: number | null;
+  spendUsdMicros: number | null; // own priced requests across this member's runs in the session
   startedAt: string;
   endedAt: string | null; // its terminal record's time, null while it is live; the duration runs from startedAt
   activity: ToolCallAction | null; // the action of its newest call that recorded one, as the call's start recorded it, or as its end named it where the start named no subject; kept once it ends; null before its first
   result: string | null; // its newest message's opening, at most 4,096 code points, once it ended
   failureReason: {
-    failureCause?: object; // the cause agent.run.failed recorded, tagged by `cause`; a provider's own helper whose lead's process ended reads `leadProcessEnded`
+    failureCause?: RunFailureCause; // includes leadProcessEnded for a helper that lost its lead's process
     providerFailureDetail?: string; // the provider's own words, where it sent them
   } | null; // null unless it failed
   ancestry: AgentTreeMember[]; // the agents above this child, empty for a step directly under a workflow run
@@ -143,11 +144,18 @@ type AdvisorUnavailableReason =
   | "execution_time_exceeded"
   | "unavailable"
   | "unknown";
+// Only a verified launch can replace its raw tool row with the child entry. Match the call
+// on its original run and epoch when stamped, even if a later message opened a new child run.
+interface HelperLaunch {
+  runId: RunId;
+  callId: ToolCallId;
+  sourceEpoch?: number;
+}
 type ChildRunLink =
   | {
       kind: "run";
       childRunId: RunId;
-      childHandle: string; // opaque queue address within the session
+      childHandle: ChildHandle; // opaque queue address within the session
       runVersion: number; // child run version for control requests
       parentRunId: RunId;
       agentId: AgentId;
@@ -156,11 +164,12 @@ type ChildRunLink =
     }
   | {
       kind: "providerChild"; // steered, interrupted and paused through the run-control child verbs by `childHandle`
-      runId: RunId;
-      childRunId: RunId;
-      runVersion: number; // parent run version for child control requests
-      childHandle: string;
-      parentChildHandle?: string; // present when its parent is itself a provider helper
+      runId: RunId; // the current carrying parent, including any recorded correction
+      childRunId: RunId; // newest own run, used to open the conversation
+      runVersion: number; // carrying run's version for pause and interrupt
+      childHandle: ChildHandle; // stable across runs of this helper within the session
+      launch?: HelperLaunch; // original verified call. A later message is a separate action.
+      parentChildHandle?: ChildHandle; // present when its parent is itself a provider helper
       state: RunState;
       // true while its newest own run, still live, was moved to the background, where it runs on
       // while its lead carries on without waiting for it: folded from `agent.subagent.backgrounded`
@@ -675,13 +684,11 @@ interface AgentListEntry {
   createdAt: string;
 }
 
-// agent.run.queued payload (Spec-005 §Run Lifecycle): a run's creation, and the one durable record
-// of how it came to be. The linkage members ride a run another run or a workflow created, on this
-// row only and never on the run's state stream; a child's parent link and its per-run limits
-// rebuild from this event alone, and so does a provider's own helper's agent-tree node, written in
-// this event's own write from the `providerChild` member. `effectiveRunConfig`
-// is the admission-resolved OrchestrationRunConfig (request override else session default), kept so
-// the token-limit enforcement rebuilds the same even if session defaults change mid-run (D-013-5).
+// agent.run.queued records the initial parent and provenance, plus providerChild for a native
+// helper. The daemon writes the helper's tree node in the same transaction. These fields stay
+// off the run state stream. A later agent.run.parentCorrected changes the parent while keeping
+// the original launch. The effectiveRunConfig records limits resolved at admission, so changes
+// to session defaults leave the run's token limit intact on replay.
 //
 // Every run names its agent exactly ONE way: `agentId` for an agent already in the projection (the
 // lead's own run names the session's lead, the `mainAgent` of its `session.created`, this way), or
@@ -700,11 +707,8 @@ type AgentRunQueuedPayload = {
   parentRunId?: RunId; // absent on a lead run, Claude Code's staged review among them, which runs in a process of its own
   reachedBy?: ChildRunProvenance; // present with parentRunId: how the child was reached
   effectiveRunConfig?: OrchestrationRunConfig;
-  // ── Path-independent admission stamps: agent.run.queued carries them for EVERY provider run,
-  // whether admitted via the ordinary agent.queueItem.create path or orchestration admission (the
-  // orchestration path threads their values through the OrchestrationRunLinkCarrier; the ordinary
-  // path stamps directly at the queue write — CP-002-10 owns the stamps either way). Never
-  // client-suppliable, and never on the run's state stream.
+  // The daemon records admission stamps for each provider run, including one opened by a
+  // direct message to an idle helper. Clients cannot supply them on a queue request.
   // As-of-admission model family, frozen here for every admitted provider run: orchestration-
   // created runs resolve agentId → agent model → pricing-family key; ordinary runs resolve from the
   // admission-resolved provider model. Derived pricing keys off it; a later agent.config.update
@@ -734,33 +738,51 @@ type AgentRunQueuedPayload = {
 // first start, the ids its provider gave it and its parent, and the ask, model and effort the start
 // names.
 interface ProviderChildStart {
-  childHandle: string; // UUID
+  childHandle: ChildHandle; // the daemon's opaque handle within this session
   provider: ProviderId;
   subagentId: SubagentId;
   parentSubagentId?: SubagentId; // absent under the lead
-  parentChildHandle?: string; // absent under the lead or where no node holds the parent
+  parentChildHandle?: ChildHandle; // absent under the lead or where no node holds the parent
   name?: string;
   role?: string;
   providerPath?: string;
   ask?: string; // the ask its provider started it with, whole, where the start names one
   modelId?: string; // the model its provider started it on, where the start names one
   effort?: string; // the effort it was started at, in the provider's word
-  startCallId?: ToolCallId; // the provider's call that started this run of the helper
+  startCallId?: ToolCallId; // can also name a later message that opened this run
 }
 
-// Orchestration queue-admission carrier (D-013-9) — IN-PROCESS seam type, not a wire shape,
-// declared in `crates/sidekicks-daemon/src/orchestration/` and never in
-// `crates/sidekicks-contracts`: the orchestration-run-service passes it to Plan-002's daemon
-// queue-admission service after its own admission pipeline passes; the agent.run.queued event
-// payload then carries these fields durably (Spec-005 §Run Lifecycle agent.run.queued row —
-// additive optional fields). The wire agent.queueItem.create handler never populates it — child-run
-// creation goes through agent.run.create only.
-interface OrchestrationRunLinkCarrier {
-  parentRunId?: RunId;
-  reachedBy?: ChildRunProvenance; // present with parentRunId: how the child was reached
-  agentId: AgentId; // the resolved target (CP-002-10): the wire's targetAgentId, written to agent.run.queued as `agentId`, or the agent minted from its targetDefinitionId, written as `resolvedAgent`
-  effectiveRunConfig: OrchestrationRunConfig; // admission-resolved post-merge values (request override else session default), persisted on agent.run.queued so the token-limit enforcement is rebuild-stable (D-013-5)
-}
+// agent.subagent.started, completed, stopped, backgrounded and foregrounded carry the
+// provider's helper identity. A subagentId alone cannot identify a helper across sessions.
+// Both event shapes use the carrying run's position. Late events supply both stamp fields.
+type CarrierStamp =
+  | { sourceEpoch: number; sourcePosition: number }
+  | { sourceEpoch?: never; sourcePosition?: never };
+type SubagentLifecyclePayload = CarrierStamp & {
+  sessionId: SessionId;
+  runId: RunId;
+  provider: ProviderId;
+  subagentId: SubagentId;
+  childRunId?: RunId;
+  parentToolCallId?: ToolCallId;
+  isLaunch?: boolean; // defaults to false. Only a verified start with a call can supply launch.
+  task?: string; // short description on the start, distinct from the opening prompt
+};
+
+// agent.subagent.progress reports cumulative measurements for one invocation.
+type SubagentProgressPayload = CarrierStamp & {
+  sessionId: SessionId;
+  runId: RunId;
+  childRunId: RunId;
+  provider: ProviderId;
+  subagentId: SubagentId;
+  tokens: number;
+  toolCount: number;
+};
+
+// agent.run.create admits a child under an agent. A provider can start a helper itself or
+// accept a direct message that opens another run on an existing helper. The daemon records
+// the parent, provenance and child identity on agent.run.queued for replay.
 ```
 
 **Method-string registry — Plan-013** (daemon JSON-RPC; procedure types per [API Payload Contracts §Procedure Types](./api-payload-contracts.md#procedure-types)):
@@ -782,7 +804,15 @@ interface OrchestrationRunLinkCarrier {
 
 **The session tools mint no method here, and that is the point.** Sessions find, read, message, start, ask, wait on, stop and organize each other through the twelve tools the daemon serves to the **providers** — `session_list`, `session_search`, `session_options`, `session_read`, `session_start`, `session_send {to, message, files?, wait?}`, `session_ask`, `session_wait`, `session_stop`, `session_update`, `session_group` and, on Codex only, `session_remind` — whose arguments the daemon parses where the call reaches it, served on the daemon's shared `sidekicks` MCP tool server, an in-process server named in Claude Code's `initialize` and one `url` entry per session on Codex — never a Codex dynamic tool — so a call arrives at the daemon as that provider's own MCP tool call and is answered there ([Spec-014 §Session Tool Texts](../../specs/014-multi-agent-orchestration.md#session-tool-texts)). A call is an ordinary tool call under the calling session's own permission level — the levels that ask raise the ordinary approval card, `Sandboxed` and `YOLO` ask nothing, and no switch, setting or cap of the app's gates it — and what a message causes follows the receiving session's own level. The name a model reads is the server's name plus the tool — `mcp__sidekicks__session_send` on Claude Code, `mcp__sidekicks.session_send` on Codex. `to` is the other session's name or id and the daemon resolves the address from its own directory, so no caller spells one; a name two sessions share is refused with both listed by id and project. `wait: true` returns the answer in the same call. `files` is an optional list of paths the sending session can read, which the daemon stages into the receiving session as attachments through [Spec-012](../../specs/012-artifacts-files-and-attachments.md)'s ingest pipeline, so they arrive as paths the receiving model reads with its own file tools on every provider rather than as bytes on this tool's own wire — both `SessionSend` rows carry the file chips a sent turn's attachments already carry, and the only bound on them is that pipeline's. The daemon reads each of those paths **as the person's own user, at send time**, and a path that does not exist or cannot be read **fails the call with that path named in the tool result** rather than being dropped from the list while the rest arrive; there is no second gate on top of that read, since the receiving session runs as the same person on the same machine and could open the path itself. No client calls them, so no wire method is registered, no error code is minted, and no event type is added: a send's result carries one state at a time — `sent`, then `delivered`, `queued`, `held`, `refused` with the provider's own reason, or `notDelivered` — and a refusal is the provider's own words rather than this corpus's error envelope. What the screen draws rides documented surfaces. The two rows are the ordinary tool events of the two sessions' logs, and a sent row's later states come over the run-state subscription. The exchange line on a session's row is the `exchange` member (`{peerSessionId, peerName, messageCount}`) of that session's `session.subscribe` entry ([§Plan-001](./session-payloads.md#plan-001--session-core)), present while the session trades messages, so one feed serves every row and the list opens no stream per session. The messages waiting for a paused session are items of that session's own queue, held in arrival order with the sending session as their origin and read through `agent.queueItem.list` ([§Run-Control Method-Name Registry](./run-control-payloads.md#run-control-method-name-registry)). The daemon's phone book of sessions and addresses and its exchange table are daemon-interior and reach no wire; beside the exchange line, the one member a client reads is `addresses` on `SessionRecord` (session-payloads.md §Plan-001), one per place, which the inspector's `Copy address` lifts.
 
-**The daemon's own agent tree, and why no verb reads it directly.** The daemon builds a parent-to-child index per session FROM THE PROVIDER STREAM — the task-started frame and its parent call id on Claude Code, the child's turn-started frame on Codex — and persists it, because neither Claude Code nor Codex lists its children back on a resume. That index is the single source of every fan-out count the screen shows and of every stop that reaches more than one child: a subtree stop is one stop per id walked from the index at every depth, never a relay through the lead, because neither Claude Code's lead nor Codex's can stop a subtree — Claude Code's own stop tool refuses a grandchild as another agent's, and Codex has no stop-all verb at all. The durable handle for a child is the run plus the provider plus the child together, never a bare child id, which is what lets a restart re-attach every child by id. Four further things the index holds are daemon-interior and reach no wire: the per-child hold key that routes a pause to the right leg, the background request issued before a lead interrupt on one provider so a foreground child is not swept with it, the per-child stop behind the two sweeping controls, and the provider's own terminal verbs that end a command an interrupt left running. `agent.childRunLink.list` above is the projection a client reads; it is a read OF the index, and no second verb exposes the index itself. The child records the screen folds are `agent.subagent.started`, `agent.subagent.completed`, `agent.subagent.stopped` (a helper already interrupted, stopped for good, its own run keeping its `interrupted` record), `agent.subagent.backgrounded` (a helper moved to the background, which the link's `isInBackground` folds), `agent.subagent.foregrounded` (a helper its lead waits on again, which clears it) and `agent.run.parentCorrected` (a run moved under the run whose call started it), whose taxonomy is [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md)'s.
+**Child identity and controls.** The daemon persists the parent and child relationships it observes in the provider stream. `agent.childRunLink.list` serves this index for the entire session, including nested children. Use the session and `childHandle` for a direct message. Pause and interrupt also bind the child run, current parent and version. A stopped helper can resume after a token limit when its conversation is still available. A permanent stop disables steering. See [child controls](./run-control-payloads.md#run-control-method-name-registry) for delivery and refusal rules.
+
+A subtree stop walks the index at every depth and addresses each child separately. The daemon keeps its hold keys, background requests before interruption, individual stops and provider command controls internal. `agent.subagent.stopped` can record a final stop of an interrupted helper while its own run keeps the interrupted state. `agent.run.parentCorrected` updates the carrying parent in the tree and the [transcript](./transcript-payloads.md#plan-010--transcript-and-reasoning).
+
+**Opening and task.** The first verified `agent.subagent.started` with `isLaunch` and `parentToolCallId` supplies `launch`. The short task can be a Claude Code task description or a Codex v2 task name rendered in words. A start with only a task name can supply the same text for the ask. Later runs keep the original launch, and the child conversation opens through its newest own run.
+
+**Measurements.** Count the current run's `agent.toolCall.invoked` rows. Sum its readable `usage.tokenCount.recorded` rows using each row's `tokenCount` or, when absent, its reported input and output tokens. A row with none of those measurements contributes no evidence. For each counter, use the larger of the observed count and the latest valid `agent.subagent.progress` total when both exist. With one source, use it alone. These sources can describe the same work.
+
+A progress report must match the helper's session, provider, identity, current child run and carrying parent at the report. A parent correction changes the accepted carrier from that point. The next invocation starts with its own counters. These display totals never create usage, prices or charges. The budget accountant supplies the member's own spend by agent ID or helper handle. Descendant charges alone leave `spendUsdMicros` null, even when the member has a subtree total in `session.budget.read`.
 
 Error vocabulary: [error-contracts.md](./error-contracts.md) §Agent and §Agent Run (D-013-11), plus `provider.capability.unsupported` for a switch axis the target driver does not have, and for the goal RPCs `session.notFound` for a session id the daemon does not hold, `agent.notFound` for an agent with no row in that session, and `provider.capability.unsupported` where the addressed agent’s provider cannot carry a goal, each before the provider is asked and appending nothing, then `session.goal.notApplied` where the provider did not confirm the command. Durable events owned by Plan-013 (Spec-005 registrations): `agent.providerBinding.changed` / `agent.providerBinding.changeFailed` (payloads above), `agent.run.rejected`, `session.spendLimit.reached` and `agent.run.tokenLimit.reached` (a limit the person set, reached), `session.goal.updated` / `session.goal.cleared` (emitted by the goal RPCs above) — see [Spec-005 §Event Type Enumeration](../../specs/005-session-event-taxonomy-and-audit-log.md#event-type-enumeration). `approval.reviewer.flagged` is not Plan-013's: the Codex normalizer emits it ([Plan-003](../../plans/003-provider-driver-contract-and-capabilities.md) T3.33).
 

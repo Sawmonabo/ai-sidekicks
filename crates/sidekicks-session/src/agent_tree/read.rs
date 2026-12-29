@@ -16,7 +16,6 @@ use sidekicks_contracts::orchestration::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::cost::{AgentSpend, UsdMicros};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -25,20 +24,20 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
-use sidekicks_store::events::session::usage::token_count_sum_sql;
 
 use crate::agent_tree::lookup::HelperBindings;
 use crate::agent_tree::read::ancestry::AncestryWalk;
 use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
 use crate::agent_tree::read::invocation::Invocations;
 use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
+use crate::budget::spend::SessionSpend;
 use crate::run::agent::{
     RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader, read_session_lead,
 };
 use crate::run::read::RunStateReader;
 
 use super::{
-    HelperConversation, agent_queue_handle, can_steer_native, latest_child_runs,
+    agent_queue_handle, can_steer_native, helper_owner_available, latest_child_runs,
     pending_bridge_opening_sql,
 };
 
@@ -106,17 +105,23 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Each listed run's visible token count. The durable tally is independent of the read bound.
+// Prefer each request's reported total, including a total without an input/output breakdown.
+// Without one, count the normalized input and output once. The budget tally is independent.
 static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT recorded.run_id, {tokens}
+        "SELECT recorded.run_id,
+          SUM(COALESCE(json_extract(recorded.payload, '$.tokenCount'),
+                       COALESCE(json_extract(recorded.payload, '$.inputTokens'), 0)
+                       + COALESCE(json_extract(recorded.payload, '$.outputTokens'), 0)))
   FROM session_events AS recorded
   WHERE recorded.session_id = @session_id
     AND recorded.type = '{usage}'
+    AND COALESCE(json_extract(recorded.payload, '$.tokenCount'),
+                 json_extract(recorded.payload, '$.inputTokens'),
+                 json_extract(recorded.payload, '$.outputTokens')) IS NOT NULL
     AND recorded.run_id IN (SELECT value FROM json_each(@run_ids))
     AND {readable}
   GROUP BY recorded.run_id",
-        tokens = token_count_sum_sql(),
         usage = SessionEventType::UsageTokenCountRecorded.as_str(),
         readable = readable_event_sql("recorded"),
     )
@@ -256,7 +261,7 @@ pub fn resolve_child(
 /// Each helper inherits missing model and effort from its nearest parent through the carrying
 /// invocation. A report of no effort overrides the requested effort. A helper's name is its node's
 /// role, its nickname kept apart, and its ask its node's; each head's spend is
-/// its member's own in `agent_spend`, 0 where the list names none; its tool calls, end, activity,
+/// its member's own in `session_spend`, absent without its own price; its tool calls, end, activity,
 /// failure and result are its own run's, a node's newest own run's.
 /// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
 /// names has no row, and as SQLite, a stored column or a stored body does.
@@ -264,7 +269,7 @@ pub fn read_agent_tree(
     reader: &Connection,
     session_id: &SessionId,
     read_bound: i64,
-    agent_spend: &[AgentSpend],
+    session_spend: &SessionSpend,
 ) -> Result<AgentChildRunLinkListResponse, AgentTreeReadError> {
     let tree = SessionTree::read(reader, session_id, read_bound)?;
     let drafts = tree.link_drafts()?;
@@ -298,6 +303,11 @@ pub fn read_agent_tree(
         (&head_runs, &ended_runs, &invocations.admitted_runs),
     )?;
 
+    let mut helpers = if tree.nodes.is_empty() {
+        HashMap::new()
+    } else {
+        head::helper_heads(reader, session_id, read_bound)?
+    };
     let mut ancestry = AncestryWalk {
         tree: &tree,
         agents: RunAgentReader::new(reader),
@@ -336,7 +346,7 @@ pub fn read_agent_tree(
         let (members, spend) = match &draft.subject {
             LinkSubject::Run { parent_run_id, .. } => (
                 ancestry.run_ancestry(*parent_run_id)?,
-                own_spend(agent_spend, |member| {
+                session_spend.own_spend(|member| {
                     matches!(member, AgentTreeMember::Agent { agent_id }
                         if *agent_id == run_agent.agent_id)
                 }),
@@ -345,7 +355,7 @@ pub fn read_agent_tree(
                 let handle = &tree.nodes[*place].child_handle;
                 (
                     ancestry.node_ancestry(*place)?,
-                    own_spend(agent_spend, |member| {
+                    session_spend.own_spend(|member| {
                         matches!(member, AgentTreeMember::ProviderChild { child_handle, .. }
                             if child_handle == handle)
                     }),
@@ -367,10 +377,11 @@ pub fn read_agent_tree(
             LinkSubject::Node { state, .. } if !state.is_terminal() => true,
             LinkSubject::Node { state, .. } => {
                 can_steer_native(state, stop_trigger)
-                    && HelperConversation::resolve(run_agent.agent_id, lead, |agent| {
-                        Ok(standalone.get(&agent).copied())
-                    })?
-                    .is_some()
+                    && helper_owner_available(
+                        run_agent.agent_id,
+                        lead,
+                        standalone.get(&run_agent.agent_id),
+                    )
                     && bindings.carries(
                         run_agent.agent_id,
                         invocation.followup_provider.as_ref(),
@@ -379,6 +390,14 @@ pub fn read_agent_tree(
                     )?
             }
         };
+        let helper = match draft.subject {
+            LinkSubject::Run { .. } => None,
+            LinkSubject::Node { place, .. } => helpers.remove(&tree.nodes[place].child_handle),
+        }
+        .unwrap_or_default();
+        // Native snapshots and the observed rows describe the same work. The latest
+        // snapshot can lag the rows, so use the larger measurement, never their sum.
+        let progress = helper.progress;
         let head = ChildRunHead {
             stop_trigger,
             provider_name: run_agent.binding.provider_name,
@@ -386,13 +405,16 @@ pub fn read_agent_tree(
             agent_name,
             nickname,
             ask,
+            task: helper.task,
             model_id: run_agent.binding.model_id,
             effort: run_agent.binding.effort,
-            tool_count: head_log.tool_count(draft.head_run),
+            tool_count: head_log
+                .tool_count(draft.head_run)
+                .max(progress.as_ref().map(|p| p.tool_count)),
             tokens: token_counts
                 .get(&draft.head_run)
                 .copied()
-                .unwrap_or(SafeInt::ZERO),
+                .max(progress.map(|p| p.tokens)),
             spend_usd_micros: spend,
             started_at: draft.started_at.clone(),
             ended_at: end.map(|end| end.ended_at.clone()),
@@ -426,6 +448,7 @@ pub fn read_agent_tree(
                     run_id,
                     run_version: tree.run(run_id)?.version,
                     child_handle: node.child_handle.clone(),
+                    launch: helper.launch,
                     parent_child_handle: node.parent_child_handle.clone(),
                     state,
                     is_in_background: !state.is_terminal()
@@ -820,17 +843,6 @@ fn read_rejected_creates(
         }
     }
     Ok(rejections)
-}
-
-// The own spend of the first entry whose member `is_member` takes, 0 where none is.
-fn own_spend(
-    agent_spend: &[AgentSpend],
-    is_member: impl Fn(&AgentTreeMember) -> bool,
-) -> UsdMicros {
-    agent_spend
-        .iter()
-        .find(|spend| is_member(&spend.agent))
-        .map_or(UsdMicros(SafeInt::ZERO), |spend| spend.own_usd_micros)
 }
 
 /// The run a node's own run hangs under. An own run is a provider subagent's, written with its

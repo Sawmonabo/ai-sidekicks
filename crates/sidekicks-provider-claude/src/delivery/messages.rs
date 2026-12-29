@@ -40,6 +40,7 @@ use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
 use crate::delivery::run_readings::ClaudeRow;
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_readings::ClaudeTaskTool;
+use crate::goals::endings::is_goal_line;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::ClaudeMcpToolCalls;
 
@@ -419,7 +420,12 @@ impl ClaudeMessageFrame {
     /// Whether a `user` frame is Claude Code's echo of a message it took off its input: a replay
     /// that answers no helper's call, since a helper's replay was never handed to it.
     pub(crate) fn is_taken_echo(&self) -> bool {
-        self.is_replay == Some(true) && self.parent_tool_use_id.is_none()
+        self.is_replay() && self.parent_tool_use_id.is_none()
+    }
+
+    /// Claude Code replayed an earlier frame.
+    pub(super) fn is_replay(&self) -> bool {
+        self.is_replay == Some(true)
     }
 
     /// Whether a `user` frame is one Claude Code made up itself, such as a stop hook's feedback.
@@ -500,8 +506,7 @@ impl ClaudeMessageFrame {
     }
 }
 
-/// Keep each opening on its run, with live arguments for tracing. Live helpers send only
-/// tool rows here. Their full messages stay in their own conversation files.
+/// Keep each message and opening on the bound run, with live arguments for tracing.
 pub(crate) fn read_claude_assistant_rows(
     frame: &mut ClaudeMessageFrame,
     session_id: SessionId,
@@ -513,9 +518,8 @@ pub(crate) fn read_claude_assistant_rows(
 ) -> Vec<ClaudeMessageRow> {
     let run_id = run.run_id;
     let mut rows = Vec::new();
-    let helper = live
-        .as_ref()
-        .is_some_and(|(_, held)| held.helper_id.is_some());
+    // A live goal line belongs on the goal row alone. File import retains its own policy.
+    let include_text = live.is_none() || !frame.text().is_some_and(is_goal_line);
     let message_id = frame.provider_message_id().and_then(event_text);
     let provider_message_id = message_id.clone().unwrap_or_else(|| {
         EventText::new(mint_uuid_v7().to_string()).expect("a uuid is a field's text")
@@ -541,8 +545,7 @@ pub(crate) fn read_claude_assistant_rows(
     for block in frame.blocks_mut() {
         let block_type = block.block_type.as_deref();
         // A redacted block carries no text, so it has no row.
-        if !helper
-            && block_type == Some("thinking")
+        if block_type == Some("thinking")
             && let Some(thinking) = block.thinking.as_ref().filter(|text| !text.is_empty())
         {
             rows.push(ClaudeMessageRow::unpaired(
@@ -551,7 +554,7 @@ pub(crate) fn read_claude_assistant_rows(
             ));
             continue;
         }
-        if !helper
+        if include_text
             && block_type == Some("text")
             && let Some(text) = block.text.as_ref().filter(|text| !text.is_empty())
         {

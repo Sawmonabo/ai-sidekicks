@@ -4,7 +4,13 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Plan-010 — Transcript And Reasoning
 
-Every paged transcript reply is bounded by the frame it becomes (Plan-010 Phase 1). A JSON-RPC reply leaves the daemon as one message of the frame codec, its JSON capped at `MAX_MESSAGE_BYTES`, and a reply over the cap is never sent: its call is answered `-32603` under its id, the connection staying open, and a subscription value over it ends that subscription with a `refused` `$/subscription/end` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)). A row-count ceiling does not bound that — a `TranscriptEventRow` carries free-form fields at `EVENT_FIELD_MAX_LEN`, and JSON encoding expands a control character to a six-byte escape, so 256 contract-valid rows exceed the cap several times over before `payload`, which this contract does not bound at all. So each of the paged members — `TranscriptReadResponse.entries`, `TranscriptChildRunExpandResponse.entries`, and `TranscriptReasoningReadResponse.reasoningEntries` — carries a byte budget (`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs`, the budget every paged reply shares — one reply's size less room for the envelope, the echoed id and a continuation cursor — declared apart from `MAX_MESSAGE_BYTES` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)) and under it, because it bounds what one reply costs the desktop to decode and draw and one message's time on the relay, so a page never grows with the transport; its figure is set from its first measurement against those two costs). `TranscriptReadResponse.runs` rides in the same frame as its `entries`, so the rows are held to the budget left beside the facts the reply carries, and the daemon counts a page against the budget left beside the facts of every run its stretch names, which the kept rows' facts never exceed. A producer stops at whichever of the row limit and the byte budget trips first, and all these replies discriminate on `hasMore` so a caller can always continue. **The row limit that binds is the CALLER'S** (Plan-010 Phase 1): `TranscriptReadRequest.limit` is optional and a response schema never sees the request, so `entries` is schema-bounded only at the global `TRANSCRIPT_READ_LIMIT_MAX` and a read for ten rows answering with two hundred and fifty-six parses — a client sizing a viewport, a budget, or a render pass from the window it asked for is handed a larger one with nothing on the reply saying the request was not honored. The effective ceiling is therefore resolved per request — the caller's `limit` where it supplied one, the same global constant where it did not, which stays the default and the schema bound — and enforced at the daemon binder beside the request-scope checks, the only layer holding both numbers. `TranscriptChildRunExpandRequest` declares no `limit`, so its ceiling is that constant, stated on the same binder so one rule covers both paged reads. **The budget bounds aggregation and never bounds a page below one entry** (Plan-010 Phase 1): a continuing arm requires at least one entry — a page promising more and delivering none re-offers the same cursor forever while reading like progress — so where the first candidate alone exceeds the budget the producer pages that single entry and the reply is refused **for its size** at the response boundary, naming the member and its measured bytes on an error frame the substrate can deliver, rather than the page-fill helper returning a bare zero whose only representable answer is the empty continuing page the schema refuses. A **terminal** arm carries no such floor: an empty final page is the honest answer to a continuation whose cursor already sat at the end and to a filtered read that matched nothing. A `session.event.subscribe` frame is cut by the same budget, each change charged with its event and its piece's body, never below one change, and the stream reads the next frame at once; an event that blows a frame by itself is an oversized event payload, and bounding it is an event-envelope and framer decision rather than one a Plan-010 page budget may make on their behalf.
+The daemon enforces both the row limit and the serialized byte budget. Every paged reply travels in a single JSON-RPC frame under `MAX_MESSAGE_BYTES`. A reply over that limit receives `-32603` under the request ID while the connection stays open. An oversized subscription value ends that subscription with a `refused` `$/subscription/end` ([Spec-006 §Wire Format](../../specs/006-local-ipc-and-daemon-control.md#wire-format)).
+
+`PAGE_MAX_BYTES` in `crates/sidekicks-contracts/src/jsonrpc/page.rs` leaves room for the envelope, request ID and continuation cursor. Measure the encoded JSON, including escaping. The budget covers `entries` and `runs` together for `transcript.read`, `entries` and `earlierRunIds` together for `transcript.childRun.expand`, and `reasoningEntries` for `transcript.reasoning.read`. The daemon reserves room for the facts or earlier run IDs of the candidate rows before cutting the page, then returns only the metadata represented by the retained rows.
+
+The daemon checks the caller's `TranscriptReadRequest.limit` when supplied. `TRANSCRIPT_READ_LIMIT_MAX` is both the default and the ceiling. Child expansion uses that ceiling and has no limit parameter. If the first row alone exceeds the byte budget, the producer includes it so the response boundary can report the oversized member and measured bytes. The cursor rules below cover empty pages after skipping events that produce no rows.
+
+Each `session.event.subscribe` frame charges every change with its event and piece body against the same budget. A frame carries at least one change, and the stream reads the next frame immediately.
 
 ```ts
 // `transcript.read`. A cursor is a position in the log, and the cursor an event carries is the
@@ -68,18 +74,18 @@ type TranscriptReadResponse =
       joinedThrough?: EventCursor; // absent only on a session with no readable event
     };
 
-// One run's facts as a window serves them
-// (`crates/sidekicks-contracts/src/transcript/run_facts.rs`): who acts for it, the account it is
-// billed to, the state it last entered and whether a rewind came after that state, folded over the
-// run's own events through foldedThroughSequence. The daemon folds the whole log, and a client
-// folds what its stream delivers onto what it was served, so a run whose naming row lies outside
-// the window still reads whole. A run's own events are those whose payload names it as runId, or
-// as the runId of an ask's holder; an intervention's targetRunId and a person's message steering
-// it are not.
+// TranscriptRunFacts in crates/sidekicks-contracts/src/transcript/run_facts.rs folds a run's
+// own events through foldedThroughSequence. The client continues the fold from the stream.
+// An own event names the run in runId or holder.runId. A targeted intervention or message
+// can be filed with the run without changing these facts.
 interface TranscriptRunFacts {
   runId: RunId;
   // who the run's first event naming anyone names, wire-verbatim, at EVENT_FIELD_MAX_LEN
   actor?: string;
+  // From agent.run.queued.providerChild.childHandle. This associates the run with its
+  // helper even on a page without the creation event. Absent for other runs. Use this
+  // handle to keep earlier child messages and tool output in the child's conversation.
+  providerChildHandle?: ChildHandle;
   // as the run's creation (agent.run.queued) named it
   admittedProviderAccountId?: ProviderAccountId;
   // the newest agent.run.<state> type the run entered, kept across a rewind
@@ -259,6 +265,11 @@ type TranscriptEventRow = TranscriptRollbackBoundary | RunScopedTranscriptEntry 
 // type parses it.
 type TranscriptReadRow = TranscriptEventRow & { content: TranscriptRowContent };
 
+// A provider helper keeps its own run ID on its messages, tool calls and usage. A helper
+// lifecycle or agent.subagent.progress event belongs to the carrying run. Its payload.childRunId links
+// the measurements to the helper without assigning the carrier's epoch or position to it.
+// See SubagentProgressPayload and HelperLaunch in orchestration-payloads.md.
+//
 // The run stamp a session.event.subscribe change carries for an event of a run (Plan-010 T2.4): the
 // same run, position, epoch, superseded marker and unseen marker the event's transcript.read row
 // carries, because the daemon computes both from one projection fold. A client marks the rows it
@@ -300,6 +311,8 @@ type ChildRunCompleteness =
 
 interface ChildRunSummary {
   runId: RunId;
+  // History and live updates use the current parent, including agent.run.parentCorrected.
+  // The event count and state describe only this run, even after a later invocation.
   parentRunId: RunId;
   state: RunState;
   // the cause its newest agent.run.failed recorded, null unless it reads `failed` with one; a
@@ -386,26 +399,32 @@ interface TranscriptChildRunExpandRequest {
   // `cursor`: one namespace, one name for the position a caller resumes from
   afterCursor?: EventCursor;
 }
-// Discriminated on hasMore exactly as TranscriptReadResponse is, and for the same reason: a child
-// run is not inherently smaller than a session window — a long-running subagent produces more rows
-// than fit one frame — so the expansion needs the same continuation, on the same two arms, with the
-// same rule about which of them may carry a cursor — and the same advancing cursor on the
-// continuing arm, empty only past the same cap of stretches passed over, for the same reason: a
-// child run's expansion loops a client on a repeated cursor exactly as a session read does. Two
-// further rules the schema enforces (Plan-010 Phase 1): every entry that carries a run identity
-// must carry THIS run's (the general arm is exempt, having none — a session-scoped row inside a
-// child's window is context, not misattribution), and runId !== parentRunId, since a run that is
-// its own parent makes the lineage graph cyclic and every walk of it — nesting, one-layer-depth
-// checking, cost attribution — non-terminating. The rows are the run's own events, the
-// interventions on it and its own children's creation rows, each of which names its child's run and
-// carries a summary naming this run as parent, which the schema admits. A run the daemon does not
-// hold is refused `agent.run.notFound`, a run with no parent `agent.run.notChild`. joinedThrough is
-// as on TranscriptReadResponse.
+// The requested run anchors the conversation. Its own state and current parent appear in
+// the response, even on a page containing only earlier work. The daemon refuses an unknown
+// run with agent.run.notFound and a run without a parent with agent.run.notChild.
+// For a provider helper, include earlier invocations whose readable agent.run.queued records
+// match the requested start's session, provider and childHandle. Both starts must name
+// providerSubagent. A matching name, call ID or provider subagent ID alone proves no link.
+// Bridge and workflow expansions stay scoped to the requested run.
+//
+// Return rows oldest first, preserving their original run IDs, epochs and positions. Include
+// each run's own rows, events directed at it and the creation rows of its immediate children.
+// A nested creation keeps its child's runId and identifies its owner through the summary's
+// parentRunId. General rows have no run ID. Every other run ID must be the requested run
+// or one of the earlier runs represented on this page.
+//
+// Follow nextCursor with the same requested runId. A continuing page must advance, even
+// when the daemon reaches its cap on stretches of skipped events. joinedThrough marks the
+// position through which the daemon joined streamed pieces, as in transcript.read.
 type TranscriptChildRunExpandResponse = {
   runId: RunId;
-  parentRunId: RunId;
+  parentRunId: RunId; // distinct from runId
   state: RunState;
-  entries: TranscriptReadRow[]; // bounded by PAGE_MAX_BYTES as well as by the row cap
+  // Required on both arms. Each earlier owner appears once, in start order, only when it owns
+  // a row on this page. Excludes runId. The list is empty if no earlier run appears on the
+  // page, and cannot exceed TRANSCRIPT_READ_LIMIT_MAX or the row count.
+  earlierRunIds: RunId[];
+  entries: TranscriptReadRow[]; // shares PAGE_MAX_BYTES with earlierRunIds
 } & (
   | { hasMore: true; nextCursor: EventCursor; joinedThrough: EventCursor }
   | { hasMore: false; nextCursor?: EventCursor; joinedThrough?: EventCursor }

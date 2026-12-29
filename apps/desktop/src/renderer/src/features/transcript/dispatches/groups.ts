@@ -1,6 +1,8 @@
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { childParents, childRunKey } from "#renderer/lib/child-run-parent.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import type { TranscriptWindowModel } from "../window/transcript-window.js";
+import { queuedHelperHandle } from "./child-run-entries.js";
 
 /** Keep the same dispatch rows while the conversation grows past their anchors. */
 export class DispatchGroups {
@@ -46,24 +48,32 @@ function groupDispatches(
   )
     return NO_DISPATCHES;
   const roots = new Map<string, ChildRunLink>();
+  const helpers = new Map<string, string>();
   const children = new Set<string>();
+  const parents = childParents(links);
+  const parentKey = parent === undefined ? undefined : childRunKey(parent);
   for (const link of links) {
     children.add(link.childRunId);
-    if (isDirectChild(link, parent)) roots.set(link.childRunId, link);
+    const owner = parents.get(childRunKey(link))!;
+    if (parentKey === undefined ? !owner.isLead : owner.key !== parentKey) continue;
+    roots.set(link.childRunId, link);
+    if (link.kind === "providerChild") helpers.set(link.childHandle, link.childRunId);
   }
   if (roots.size === 0) return NO_DISPATCHES;
   const groups = new Map<string, string[]>();
   let siblings: { parentId: string; ids: string[]; superseded: boolean } | undefined;
   for (const row of model.rows) {
-    // A helper can have both a handoff and its own creation. Keep whichever arrived first.
+    // The first launch, handoff or creation keeps its place even when a resume changed the run.
+    const handle = queuedHelperHandle(row);
     const id =
+      (handle === undefined ? undefined : helpers.get(handle)) ??
       model.childRunEntryByRowId.get(row.id)?.summary.runId ??
       model.handoffEntryByRowId.get(row.id)?.childRunId;
     if (id !== undefined) {
       const root = roots.get(id);
       if (root === undefined) continue;
       roots.delete(id);
-      const parentId = root.kind === "run" ? root.parentRunId : root.runId;
+      const parentId = parents.get(childRunKey(root))!.key;
       const superseded = model.supersededRowIds.has(row.id);
       if (
         siblings === undefined ||
@@ -87,16 +97,3 @@ function groupDispatches(
 }
 
 const NO_DISPATCHES: Groups = new Map();
-
-function isDirectChild(link: ChildRunLink, parent: ChildRunLink | undefined): boolean {
-  if (parent === undefined) return link.head.ancestry.length === 1;
-  if (link.kind === "run") {
-    const ancestor = link.head.ancestry.at(-1);
-    return ancestor?.kind === "providerChild"
-      ? ancestor.childHandle === parent.childHandle
-      : link.parentRunId === parent.childRunId;
-  }
-  return link.parentChildHandle === undefined
-    ? link.runId === parent.childRunId
-    : link.parentChildHandle === parent.childHandle;
-}

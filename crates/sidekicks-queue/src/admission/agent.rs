@@ -12,9 +12,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::children::AgentChildRunControlRefusedReason;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{
-    MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
-};
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -30,16 +28,12 @@ use sidekicks_provider::driver::error_causes::RecoveryOrigin;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_session::agent_tree::lookup::helper_owner;
-use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agent_tree::{
-    ChildRunScope, HelperConversation, agent_queue_handle, latest_child_run, live_child_runs,
+    ChildRunScope, agent_queue_handle, latest_child_run, live_child_runs,
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
-use sidekicks_session::queue_store::{
-    HelperFollowup, QueueItemReader, QueueItemRecord, QueueMessageBody,
-};
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord, QueueMessageBody};
 use sidekicks_session::run::agent::{RunAgentReader, read_session_lead};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::start_request::{
@@ -65,6 +59,7 @@ use crate::refusals::conversation_unavailable;
 
 mod approval;
 mod dispatch;
+mod reattach;
 
 use approval::ApprovalTurn;
 
@@ -75,39 +70,6 @@ pub(crate) enum ChildContinuation {
     Agent(AgentId),
     /// Only this turn may take the new opening.
     Interrupted(RunId),
-}
-
-/// The provider conversation that created a native helper, even if its original turn ended.
-pub(crate) enum HelperParent {
-    /// The session lead and the account its next turn would use.
-    Lead(ProviderAccountId),
-    /// An independent agent, whose own queue and provider can differ from the lead's.
-    Agent {
-        /// The agent that can reach this helper.
-        agent_id: AgentId,
-        /// Its newest standalone turn.
-        run_id: RunId,
-        /// How to deliver to that turn.
-        state: RunState,
-        /// Whether an interrupted turn can continue on this queue.
-        can_continue: bool,
-    },
-}
-
-/// Instructions for a helper travel on its parent's turn. Its message stays on its row.
-pub(crate) fn helper_followup(
-    driver: &dyn ProviderDriver,
-    node: &AgentTreeNode,
-    content: &MessageContent,
-    parent: &HelperParent,
-) -> HelperFollowup {
-    HelperFollowup {
-        provider: node.provider_name.clone(),
-        child_handle: node.child_handle.clone(),
-        child_run_id: node.own_run_id,
-        through_lead: matches!(parent, HelperParent::Lead(_)),
-        instruction: driver.helper_followup(&node.subagent_id, content).into(),
-    }
 }
 
 /// The resolved provider and directory of a person's run, re-read on recovery.
@@ -239,50 +201,6 @@ impl QueueAdmission {
                 require_child_target(&snapshot, session, target, bound)
             })
             .await
-    }
-
-    /// Finds the conversation that owns a helper. A different provider cannot wake it.
-    pub(crate) async fn helper_parent(
-        &self,
-        node: &AgentTreeNode,
-    ) -> Result<Option<(HelperParent, Arc<dyn ProviderDriver>)>, QueueError> {
-        let session_id = node.session_id;
-        let run_id = node.own_run_id;
-        let provider = node.provider_name.clone();
-        let bound = session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
-        let owner = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                let snapshot = reader.unchecked_transaction()?;
-                let reader = &snapshot;
-                let Some(agent_id) = helper_owner(reader, session_id, run_id, &provider, bound)?
-                else {
-                    return Ok::<_, QueueError>(None);
-                };
-                let lead = read_session_lead(reader, &session_id, bound)?.map(|lead| lead.agent_id);
-                Ok(HelperConversation::resolve(agent_id, lead, |agent| {
-                    latest_child_run(reader, session_id, agent, bound)
-                })?)
-            })
-            .await?;
-        match owner {
-            Some(HelperConversation::Agent { agent_id, run }) => Ok(Some((
-                HelperParent::Agent {
-                    agent_id,
-                    run_id: run.run_id,
-                    state: run.state,
-                    can_continue: run.provenance == ChildRunProvenance::BridgeRun,
-                },
-                self.deps.providers.lookup(&node.provider_name)?,
-            ))),
-            Some(HelperConversation::Lead) => {
-                let (provider, account, driver) = self.admit_session_account(session_id).await?;
-                Ok((provider == node.provider_name)
-                    .then_some((HelperParent::Lead(account), driver)))
-            }
-            None => Ok(None),
-        }
     }
 
     /// A native helper interrupted at a tool hook still belongs to this process.
@@ -791,7 +709,6 @@ impl AgentStart {
         let deps = &self.admission.deps;
         let (expected_handle, message) = match &self.input {
             AgentInput::Message(message) => {
-                crate::delivery::check_followup(&deps.providers, message, self.driver.as_ref())?;
                 let OpeningItem::Ready(item) = DriverOpening::of(message)
                     .ok_or("the agent's opening is not a message")?
                     .item

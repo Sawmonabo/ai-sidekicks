@@ -169,6 +169,10 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
           readonly sessionTool?: SessionToolActivity;
           /** The provider event is represented on the session tool's own row. */
           readonly hasSessionOpening?: true;
+          /** The Sidekick dispatch that represents this native launch instead of a tool card. */
+          readonly dispatchChildRunId?: string;
+          /** A message or call drawn only in the conversation of the child that owns it. */
+          readonly isChildBody?: true;
           /** The command's ending, filed on the tool call that started it. */
           readonly commandEnd?: AgentCommandEndedPayload;
           /** When another opening shares the id, wait for a handoff or withhold an ambiguous line. */

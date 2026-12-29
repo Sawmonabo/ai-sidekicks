@@ -1,4 +1,4 @@
-//! Direct retry of an idle V1 helper. Its parent supplies durable lineage, never
+//! Direct user input to an idle V1 helper. Its parent supplies durable lineage, never
 //! a substitute input target or a fabricated active run.
 
 use std::path::Path;
@@ -7,7 +7,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::SubagentPolicy;
-use sidekicks_provider::run::delivery::HelperApproval;
+use sidekicks_provider::run::delivery::{DirectHelperInput, DirectHelperSource};
 
 use super::CodexHelperStart;
 use crate::app_server_protocol::TURN_START_METHOD;
@@ -23,38 +23,54 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::view::CodexThreadReading;
 
 impl CodexFrameDelivery {
-    /// Neither a discussion nor an approval may take another input's turn.
+    /// A cold recipient and a registered one both have to be free of an
+    /// existing delivery and any stop that applies to the next turn.
+    pub(super) fn available_for_input(
+        &self,
+        record: &CodexSessionRecord,
+        thread: &str,
+        source: Option<DirectHelperSource>,
+    ) -> bool {
+        let delivery = &record.delivery;
+        let stops = &self.dependencies.stopped_helpers;
+        !delivery.helper_message_by_thread_id.contains_key(thread)
+            && !delivery.child_run_by_thread_id.contains_key(thread)
+            && !delivery.waiting_helper_thread_ids.contains(thread)
+            && !stops.is_stopped_with_every_agent(record.session_id, thread)
+            // Only the device queue verifies a limit release when claiming the opening.
+            && (matches!(source, Some(DirectHelperSource::Message(_)))
+                || !stops.is_stopped_at_token_limit(record.session_id, thread))
+    }
+
+    /// No direct input may take another sender's turn.
     pub(super) fn direct_recipient<'a>(
         &self,
         record: &'a CodexSessionRecord,
         thread: &str,
+        source: Option<DirectHelperSource>,
     ) -> Option<&'a CodexChildRun> {
-        let delivery = &record.delivery;
-        let resting = delivery.resting_helper_by_thread_id.get(thread)?;
-        let stops = &self.dependencies.stopped_helpers;
+        let resting = record.delivery.resting_helper_by_thread_id.get(thread)?;
         (resting.multi_agent_version == CodexMultiAgentVersion::V1
-            && !delivery.helper_message_by_thread_id.contains_key(thread)
-            && !delivery.child_run_by_thread_id.contains_key(thread)
-            && !delivery.waiting_helper_thread_ids.contains(thread)
-            && !stops.is_stopped_at_token_limit(record.session_id, thread)
-            && !stops.is_stopped_with_every_agent(record.session_id, thread))
+            && self.available_for_input(record, thread, source))
         .then_some(resting)
     }
 
     /// Resolve the original native parent from Codex even if it has since
     /// rested. The engine verifies the stored node and admission before the
-    /// approval request. A refused start has no authority to deliver input.
-    pub(super) async fn open_approved_run(
+    /// first request. A refused start has no authority to deliver input.
+    pub(super) async fn open_direct_run(
         &self,
         record: &mut CodexSessionRecord,
         target: &IdleConversation,
         reading: &CodexThreadReading,
         parent_run_id: RunId,
-        denied_run: RunId,
+        source: DirectHelperSource,
     ) -> Result<(), CodexError> {
         let missing = || no_live_session_refusal(target.session_id);
         let thread = target.thread_id.as_str();
-        let resting = self.direct_recipient(record, thread).ok_or_else(missing)?;
+        let resting = self
+            .direct_recipient(record, thread, Some(source))
+            .ok_or_else(missing)?;
         let parent = reading.spawned_by.as_ref().ok_or_else(missing)?;
         let binding_id = record.binding_id.clone().ok_or_else(missing)?;
         let settings = &record.thread_settings;
@@ -96,8 +112,8 @@ impl CodexFrameDelivery {
             None,
             resting.multi_agent_version,
         );
-        let approval = HelperApproval {
-            denied_run,
+        let direct = DirectHelperInput {
+            source,
             session_id: record.session_id,
             agent_id: resting.agent_id,
             account: target.provider_account_id.clone(),
@@ -120,15 +136,11 @@ impl CodexFrameDelivery {
                 parent_run_id,
                 parent_subagent_id,
                 start,
-                Some(Box::new(approval)),
+                false,
+                Some(Box::new(direct)),
                 TURN_START_METHOD,
             )
             .await;
-        if child.admission.is_some() {
-            self.dependencies
-                .stopped_helpers
-                .release(record.session_id, thread);
-        }
         bind_codex_helper_run(
             record,
             &self.dependencies.run_routes,

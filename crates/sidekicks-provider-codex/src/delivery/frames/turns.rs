@@ -333,6 +333,8 @@ impl CodexFrameDelivery {
         self.flush_run_rows(record, turn_run.run_id).await;
         self.end_held_continuation(record, &turn_id, &turn_run)
             .await;
+        record.helper_openings.remove(&turn_run.run_id);
+        record.unechoed_steers_by_turn_id.remove(&turn_id);
         record.delivery.forget_helper_run_marks(helper_thread_id);
         record
             .delivery

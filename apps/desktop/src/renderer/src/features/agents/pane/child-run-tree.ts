@@ -4,6 +4,7 @@ import type { AgentTreeMember } from "@ai-sidekicks/contracts/agent/tree";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { RUN_INITIAL_STATE } from "@ai-sidekicks/contracts/run/state";
 import { isRunSettled } from "#renderer/lib/run-state.js";
+import { childParents, childRunKey } from "#renderer/lib/child-run-parent.js";
 
 /** One child as the tree draws it: the link, its stable key and how deep it sits. */
 export interface ChildRunTreeRow {
@@ -23,7 +24,7 @@ export function childRunTreeRows(
   const aliases = new Map<string, string>();
   const entries = new Map<string, ChildRunLink>();
   for (const child of children) {
-    const run = keyOf(child);
+    const run = childRunKey(child);
     const key = by === "run" ? run : child.childHandle;
     aliases.set(run, key);
     includeRun(entries, key, child, failures);
@@ -31,8 +32,9 @@ export function childRunTreeRows(
   const keys = new Set(entries.keys());
   const childrenByParentKey = new Map<string, ChildRunLink[]>();
   const roots: ChildRunLink[] = [];
+  const parents = childParents(children);
   const parentOf = (child: ChildRunLink): string => {
-    const parent = parentKeyOf(child);
+    const parent = parents.get(childRunKey(child))!.key;
     return aliases.get(parent) ?? parent;
   };
   for (const child of entries.values()) {
@@ -50,7 +52,7 @@ export function childRunTreeRows(
     const pending = [{ link: root, depth: 0 }];
     while (pending.length > 0) {
       const { link, depth } = pending.pop()!;
-      const key = aliases.get(keyOf(link))!;
+      const key = aliases.get(childRunKey(link))!;
       if (!keys.delete(key)) continue;
       rows.push({ key, link, depth, parentKey: parentOf(link) });
       const siblings = childrenByParentKey.get(key);
@@ -61,7 +63,7 @@ export function childRunTreeRows(
     }
   }
   for (const root of roots) draw(root);
-  // A helper can resume under one of its own past children. Draw that branch once.
+  // Grouping multiple agent runs can join two more branches. Draw each once.
   for (const key of keys) draw(entries.get(key)!);
   return rows;
 }
@@ -113,30 +115,4 @@ function includeRun(
   ) {
     entries.set(key, child);
   }
-}
-
-function parentKeyOf(link: ChildRunLink): string {
-  if (link.kind === "run") {
-    // The run id alone cannot identify a helper after it has taken another turn.
-    const parent = link.head.ancestry.at(-1);
-    return parent?.kind === "providerChild"
-      ? helperKey(parent.childHandle)
-      : runKey(link.parentRunId);
-  }
-  return link.parentChildHandle === undefined
-    ? runKey(link.runId)
-    : helperKey(link.parentChildHandle);
-}
-
-// The service mints a stable handle for each native helper, even when its carrying run changes.
-function keyOf(link: ChildRunLink): string {
-  return link.kind === "run" ? runKey(link.childRunId) : helperKey(link.childHandle);
-}
-
-function runKey(runId: string): string {
-  return `run:${runId}`;
-}
-
-function helperKey(childHandle: string): string {
-  return `helper:${childHandle}`;
 }

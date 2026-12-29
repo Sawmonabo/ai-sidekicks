@@ -166,13 +166,13 @@ pub(crate) enum CodexHelperReopen {
         /// The helper role retained in the persisted tree, if recorded.
         role: Option<String>,
     },
-    /// The approval read the native ancestry on this exact conversation and dial.
-    Approval {
+    /// A direct input verified native ancestry on this exact conversation and dial.
+    Direct {
         /// The native parent on the verified path to this session.
         parent: String,
-        /// The lead that owns the blocked action.
+        /// The root conversation of this helper.
         root: String,
-        /// The payer when the block was selected.
+        /// The payer when the recipient was selected.
         account: ProviderAccountId,
         /// Where Codex reported its ancestry.
         connection: Arc<CodexAppServerConnection>,
@@ -345,8 +345,10 @@ pub(crate) enum CodexSessionCall {
         target: Box<crate::session::controls::IdleConversation>,
         /// An accepted action or a message for this helper.
         input: crate::session::controls::IdleHelperInput,
-        /// Fails if the helper has no admission or Codex did not confirm the turn.
-        reply: oneshot::Sender<Result<(), CodexError>>,
+        /// A queued opening still needs its own echo after the turn starts.
+        reply: oneshot::Sender<
+            Result<Option<crate::delivery::children::later_runs::HelperOpening>, CodexError>,
+        >,
     },
     /// Reads what a turn the daemon starts and `Allow once` act on.
     ReadSession {

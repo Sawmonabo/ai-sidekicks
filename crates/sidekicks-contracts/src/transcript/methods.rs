@@ -31,7 +31,7 @@ methods! {
             result: TranscriptReasoningReadResponse,
             refusals: [AgentRunNotFound, SessionEventCursorUnresolvable],
         },
-        /// Expands one summarized child-run row into its own rows.
+        /// Expands a child conversation through the requested run.
         TranscriptChildRunExpand = query "transcript.childRun.expand" {
             mutating: false,
             params: TranscriptChildRunExpandRequest,

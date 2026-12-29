@@ -36,6 +36,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::RunOpeningItem;
 use crate::driver::ports::MessageDispatch;
 use crate::run::delivery::RunSetupRefusal;
+use crate::runtime_binding::store::RuntimeBinding;
 
 /// A skill picked for a message as its provider listed it: its name and the file the provider
 /// loads it from, absolute. The daemon resolves a person's pick to it, so no path a client sent
@@ -256,15 +257,26 @@ pub struct ResumeRunOutcome {
     pub is_hold_lost: bool,
 }
 
+/// The provider helper that received a physical input and the binding it ran on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HelperReceiptTarget {
+    /// The helper's own provider conversation.
+    pub subagent_id: SubagentId,
+    /// The conversation leg that owns this helper.
+    pub binding: Box<RuntimeBinding>,
+}
+
 /// Params of `find_taken_messages`: messages a resume of the run sent with no answer back, by the
 /// ids they went under, to look up in the provider's own record of the conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FindTakenMessagesParams {
     /// The session.
     pub session_id: SessionId,
     /// The run the messages were sent into, when already known. A peer send
     /// can open a new turn and have no receiver run until the provider replies.
     pub run_id: Option<RunId>,
+    /// Only this helper's own record can confirm a direct input to it.
+    pub helper: Option<HelperReceiptTarget>,
     /// The original logical ids. A driver resolves the physical input each went under.
     pub message_ids: Vec<QueueItemId>,
 }

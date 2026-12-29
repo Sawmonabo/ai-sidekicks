@@ -580,13 +580,13 @@ impl RunInboundDispatch {
             }
             InboundDelivery::ChildRun {
                 binding,
-                approval,
+                direct,
                 parent_run_id,
                 subagent,
             } => (
                 binding,
                 Absorbable::Run(RunWork::ChildRun {
-                    approval,
+                    direct,
                     parent_run_id,
                     subagent,
                 }),
@@ -780,6 +780,7 @@ fn late_row_statements(row: &LateAppendableRow) -> Vec<WriteStatement> {
         | LateAppendableRow::AgentToolCallFailed(_)
         | LateAppendableRow::AgentCommandEnded(_)
         | LateAppendableRow::AgentSubagentStarted(_)
+        | LateAppendableRow::AgentSubagentProgress(_)
         | LateAppendableRow::AgentSubagentBackgrounded(_)
         | LateAppendableRow::AgentSubagentForegrounded(_)
         | LateAppendableRow::AgentSubagentCompleted(_)
@@ -837,6 +838,7 @@ fn tool_call_opening_of(row: &LateAppendableRow) -> Option<(RunId, String, CallO
         LateAppendableRow::AgentMessageSent(_)
         | LateAppendableRow::AgentToolCallInvoked(_)
         | LateAppendableRow::AgentSubagentStarted(_)
+        | LateAppendableRow::AgentSubagentProgress(_)
         | LateAppendableRow::AgentSubagentCompleted(_)
         | LateAppendableRow::AgentSubagentBackgrounded(_)
         | LateAppendableRow::AgentSubagentForegrounded(_)

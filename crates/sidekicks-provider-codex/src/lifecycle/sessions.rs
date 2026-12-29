@@ -777,13 +777,25 @@ impl CodexDriver {
         if writes.is_empty() {
             return Ok(TakenMessages::default());
         }
-        let Some((service, thread_id)) = self.session_conversation(params.session_id).await? else {
+        let session = params.session_id;
+        let (conversation, helper) = if let Some(target) = params.helper {
+            if target.binding.provider_name != DESCRIPTOR.provider_id() {
+                return Ok(TakenMessages::from_record(&writes, |_| false, false));
+            }
+            (
+                self.stored_conversation(session, *target.binding).await?,
+                Some(target.subagent_id),
+            )
+        } else {
+            (self.session_conversation(session).await?, None)
+        };
+        let Some((service, thread_id)) = conversation else {
             return Err(DriverError::Internal(
                 "Codex has no conversation to check for this message.".into(),
             ));
         };
         let connection = service.connection()?;
-        Ok(find_codex_receipts(&connection, &thread_id, &writes).await?)
+        Ok(find_codex_receipts(&connection, &thread_id, helper.as_ref(), &writes).await?)
     }
 
     // Sends `turn/interrupt` for every open turn of each live session on a service the daemon does

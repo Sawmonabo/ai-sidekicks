@@ -70,17 +70,17 @@ async fn only_a_message_kept_with_no_process_is_carried_as_words() {
 
     let kept = fixture
         .delivery
-        .kept_words(fixture.session_id)
+        .kept_input(fixture.session_id, fixture.run_id)
         .await
         .expect("the kept words read");
     fixture.delivery.forget_kept_words(fixture.run_id);
 
     assert_eq!((unheld_read, held_read), (vec![unheld.id], vec![held.id]));
     assert_eq!(
-        kept.get(&fixture.run_id)
-            .map(|words| words.message_ids.clone()),
-        Some(vec![unheld.id])
+        kept.reservations.get(&fixture.run_id).map(Vec::as_slice),
+        Some([unheld.id].as_slice())
     );
+    assert_eq!(kept.lead_words.as_deref(), Some("Look again"));
     assert!(!fixture.delivery.is_handed(&unheld.id));
     assert!(fixture.delivery.is_handed(&held.id));
 }

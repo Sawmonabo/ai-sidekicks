@@ -19,8 +19,8 @@ use super::{
     ProviderSessions,
 };
 
-/// The messages owned by outstanding continuations in one session. A single
-/// provider write may carry several different runs' words.
+/// Reservations owned by outstanding continuations. Only the lead's
+/// messages can have crossed the provider boundary.
 #[derive(Default)]
 pub struct HeldContinueMessages(HashMap<QueueItemId, (RunId, Option<bool>)>);
 
@@ -58,7 +58,12 @@ impl ProviderSessions {
                 .then_some(true)
                 .or_else(|| held.admission.as_ref().and_then(ContinueAdmission::settled));
             for (run, ids) in &held.continued_messages {
-                messages.extend(ids.iter().map(|id| (*id, (*run, taken))));
+                let receipt = if *run == held.lead_run_id {
+                    taken
+                } else {
+                    Some(false)
+                };
+                messages.extend(ids.iter().map(|id| (*id, (*run, receipt))));
             }
         }
         HeldContinueMessages(messages)
@@ -153,13 +158,13 @@ impl ProviderSessions {
         hand: &RuntimeBindingId,
         messages: Option<&dyn KeptMessages>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let runs = {
+        let (lead_run_id, runs) = {
             let mut handed = lock(&self.continues.handed);
             let Some(held) = handed.get_mut(hand) else {
                 return Ok(());
             };
             held.taken = true;
-            held.answered_runs.clone()
+            (held.lead_run_id, held.answered_runs.clone())
         };
         if !runs.is_empty() {
             self.deps
@@ -174,16 +179,22 @@ impl ProviderSessions {
         loop {
             let next = lock(&self.continues.handed)
                 .get(hand)
-                .and_then(|held| held.continued_messages.first().cloned());
+                .and_then(|held| held.continued_messages.last().cloned());
             let Some((run_id, ids)) = next else {
                 break;
             };
             let Some(messages) = messages else {
                 return Err("kept continuation messages require their queue".into());
             };
-            messages.deliver_carried(run_id, ids).await?;
+            if run_id == lead_run_id {
+                messages.deliver_carried(run_id, ids).await?;
+            } else {
+                // The lead resumed. Reconciliation can now try the helper's
+                // own driver, which alone can acknowledge this message.
+                messages.release_helper(run_id, &ids);
+            }
             if let Some(held) = lock(&self.continues.handed).get_mut(hand) {
-                held.continued_messages.remove(0);
+                held.continued_messages.pop();
             }
         }
         if let Some(held) = lock(&self.continues.handed).remove(hand) {

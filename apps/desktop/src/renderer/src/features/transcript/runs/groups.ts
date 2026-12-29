@@ -136,6 +136,7 @@ export class RunGroupIndex {
       return undefined;
     }
     const run = row.kind === "general" ? undefined : this.#runOf(row.runId);
+    if (row.isChildBody) return undefined;
     if (isNotification) {
       const group = this.#notificationGroupOf(row);
       if (group === undefined || (run !== undefined && group.run !== run)) {
@@ -144,6 +145,10 @@ export class RunGroupIndex {
       // A notification draws, but it is no card: it neither breaks nor opens a stretch.
       this.#join(group, row, false, true);
       return group.key;
+    }
+    if (row.dispatchChildRunId !== undefined) {
+      if (!row.hasToolOpening) this.#countOutsideCard();
+      return undefined;
     }
     if (
       (rowKind !== undefined && rowKind !== "tool-call") ||

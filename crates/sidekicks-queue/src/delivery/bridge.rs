@@ -1,10 +1,9 @@
-//! Check scoped peer input and native follow-ups against the receiving driver at handoff.
+//! Check scoped peer input against the receiving driver at handoff.
 
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
-use sidekicks_contracts::run::children::AgentChildRunControlRefusedReason;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
@@ -19,37 +18,15 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::QueueDelivery;
 use crate::error::QueueError;
-use crate::refusals::conversation_unavailable;
 
 /// Ordinary input and unrestricted peer calls have no delegation to verify.
 pub(super) fn bridge_grant(item: &QueueItemRecord) -> Option<&BridgeGrant> {
     item.body.as_message()?.bridge_grant()
 }
 
-/// A deferred resume with no driver cannot verify either kind of addressed input.
+/// A deferred resume with no driver cannot verify a scoped bridge grant.
 pub(super) fn requires_recipient(item: &QueueItemRecord) -> bool {
-    item.body
-        .as_message()
-        .is_some_and(|message| message.followup.is_some() || message.bridge_grant().is_some())
-}
-
-/// A switch may settle after enqueue. Only the original driver understands the native handle.
-pub(crate) fn check_followup(
-    providers: &ProviderRegistry,
-    item: &QueueItemRecord,
-    driver: &dyn ProviderDriver,
-) -> Result<(), DriverError> {
-    if let Some(helper) = item
-        .body
-        .as_message()
-        .and_then(|message| message.followup.as_ref())
-        && !providers.matches_driver(&helper.provider, driver)?
-    {
-        return Err(
-            conversation_unavailable(AgentChildRunControlRefusedReason::ProviderRefused).into(),
-        );
-    }
-    Ok(())
+    bridge_grant(item).is_some()
 }
 
 /// Each message has its own grant. A batch shares the recipient read and
@@ -91,7 +68,6 @@ impl BoundRecipient<'_> {
         item: &QueueItemRecord,
         driver: &dyn ProviderDriver,
     ) -> Result<(), DriverError> {
-        check_followup(self.providers, item, driver)?;
         if let Some(grant) = bridge_grant(item) {
             self.check(grant, driver)?;
         }

@@ -21,7 +21,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_provider::run::delivery::{
-    ChildRunSubagent, DeliveryBinding, HelperApproval, InboundDelivery, InboundOutcome,
+    ChildRunSubagent, DeliveryBinding, DirectHelperInput, InboundDelivery, InboundOutcome,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 
@@ -41,8 +41,8 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
 use crate::turn_evidence::{CodexTurnStatus, compose_codex_child_terminal};
 
-mod approval;
 pub(crate) mod background;
+mod direct;
 pub(crate) mod later_runs;
 
 /// What a helper's child run carries from Codex: its names and path, the ask it was spawned with,
@@ -286,6 +286,7 @@ impl CodexFrameDelivery {
                     parent_run_id,
                     parent_subagent_id,
                     helper_start,
+                    true,
                     None,
                     ITEM_COMPLETED_METHOD,
                 )
@@ -375,7 +376,15 @@ impl CodexFrameDelivery {
         record.delivery.helper_waits.forget_helper(child_thread_id);
         // A replay of this start cannot open the helper's next run, even if
         // the only frame we observed before it rested was the completion.
+        if let Some(turn) = turn_id
+            && child.hook_turn_id.as_deref() == Some(turn)
+        {
+            record.unechoed_steers_by_turn_id.remove(turn);
+        }
         child.hook_turn_id = turn_id.map(str::to_owned);
+        if let Some(admission) = &child.admission {
+            record.helper_openings.remove(&admission.run_id);
+        }
         let was_admitted = child.admission.is_some();
         let _delivery = child
             .admission
@@ -500,12 +509,13 @@ impl CodexFrameDelivery {
         parent_run_id: RunId,
         parent_subagent_id: Option<SubagentId>,
         mut helper_start: CodexHelperStart,
-        approval: Option<Box<HelperApproval>>,
+        is_launch: bool,
+        direct: Option<Box<DirectHelperInput>>,
         method: &str,
     ) -> Option<CodexBoundChildRun> {
         // Keep a granted start through the append. A resumed thread can
         // identify the recipient even when Codex omitted the message id.
-        let opening = approval
+        let opening = direct
             .is_none()
             .then(|| {
                 self.dependencies.run_routes.take_helper_opening(
@@ -527,8 +537,13 @@ impl CodexFrameDelivery {
             helper_start.role =
                 Some(FreeFormText::new(definition.name.clone()).expect("a default role"));
         }
+        // A V2 launch carries the normalized task name in place of a prompt.
+        let task = match helper_start.multi_agent_version {
+            CodexMultiAgentVersion::V2 => helper_start.ask.clone(),
+            CodexMultiAgentVersion::V1 => None,
+        };
         let start = InboundDelivery::ChildRun {
-            approval,
+            direct,
             binding: DeliveryBinding {
                 binding_id: child.binding_id.clone(),
                 operation: Some(DeliveryOperation {
@@ -595,12 +610,11 @@ impl CodexFrameDelivery {
                 binding_id: child.binding_id.clone(),
                 operation: None,
             },
-            row: LateAppendableRow::AgentSubagentStarted(subagent_row(
-                record,
-                child,
-                parent_run_id,
-                child_run_id,
-            )),
+            row: LateAppendableRow::AgentSubagentStarted(SubagentLifecyclePayload {
+                is_launch,
+                task,
+                ..subagent_row(record, child, parent_run_id, child_run_id)
+            }),
             content: None,
         };
         let start_row_event_id = self
@@ -638,6 +652,8 @@ fn subagent_row(
         subagent_id: child.subagent_id.clone(),
         child_run_id,
         parent_tool_call_id: start_call_id(child),
+        is_launch: false,
+        task: None,
         source_epoch: None,
         source_position: None,
     }

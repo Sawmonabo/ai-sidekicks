@@ -6,13 +6,17 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::orchestration::{CHILD_RUN_RESULT_MAX_LEN, ChildRunFailureReason};
+use sidekicks_contracts::orchestration::{
+    CHILD_RUN_RESULT_MAX_LEN, ChildRunFailureReason, HelperLaunch,
+};
 use sidekicks_contracts::provider::tool_call::ToolCallAction;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, MessageText, read_message_words};
+use sidekicks_contracts::run::subagent::{SubagentLifecyclePayload, SubagentProgressPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -26,7 +30,113 @@ use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_col
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
 use sidekicks_store::transcript::rejoin::{RowReads, row_condition_sql};
 
+use crate::agent_tree::store::read_child_handle;
 use crate::transcript::tool::{Display, display_sql};
+
+use super::{CURRENT_HELPER_SQL, HELPER_ALIAS_JOIN};
+
+// Keep the original launch even after a new message opens another run. A late parent correction
+// changes which carrier can report progress from that point onward. Match it before taking the
+// latest snapshot, so an old carrier's late report cannot replace a valid reading.
+static SELECT_HELPER_HEADS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT node.child_handle, node.own_run_id, started.type, started.payload, MAX(started.sequence)
+           FROM session_events AS started
+           {HELPER_ALIAS_JOIN}
+           JOIN session_events AS queued
+             ON queued.session_id = started.session_id AND queued.type = '{queued}'
+            AND queued.run_id = json_extract(started.payload, '$.childRunId')
+            AND queued.sequence < started.sequence AND {queued_readable}
+           JOIN agent_tree_nodes AS node
+             ON node.session_id = started.session_id
+            AND node.child_handle = json_extract(queued.payload, '$.providerChild.childHandle')
+            AND node.provider_name = json_extract(queued.payload, '$.providerChild.provider')
+            AND node.provider_name = json_extract(started.payload, '$.provider')
+            AND node.subagent_id = {CURRENT_HELPER_SQL}
+           LEFT JOIN session_events AS correction
+             ON correction.session_id = queued.session_id AND correction.run_id = queued.run_id
+            AND correction.type = '{corrected}' AND {correction_readable}
+            AND correction.sequence > queued.sequence AND correction.sequence < started.sequence
+          WHERE started.session_id = @session_id AND {readable}
+            AND started.type IN ('{started}', '{progress}')
+            AND started.run_id = json_extract(started.payload, '$.runId')
+            AND (started.type = '{started}' OR (
+                node.own_run_id = queued.run_id
+                AND started.run_id = COALESCE(json_extract(correction.payload, '$.parentRunId'),
+                                             json_extract(queued.payload, '$.parentRunId'))))
+          GROUP BY node.child_handle, started.type,
+                   CASE WHEN started.type = '{started}' THEN started.sequence END
+          ORDER BY MAX(started.sequence)",
+        started = SessionEventType::AgentSubagentStarted.as_str(),
+        progress = SessionEventType::AgentSubagentProgress.as_str(),
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        corrected = SessionEventType::AgentRunParentCorrected.as_str(),
+        correction_readable = readable_event_sql("correction"),
+        queued_readable = readable_event_sql("queued"),
+        readable = readable_event_sql("started"),
+    )
+});
+
+/// The provider's description and original launch belong to the helper. Its counters belong
+/// only to its current invocation and never contribute to the usage ledger.
+#[derive(Default)]
+pub(super) struct HelperHead {
+    /// The first description the provider supplied.
+    pub(super) task: Option<MessageContent>,
+    /// The original launch, excluding later messages.
+    pub(super) launch: Option<HelperLaunch>,
+    /// The newest measured totals since the current run started.
+    pub(super) progress: Option<SubagentProgressPayload>,
+    has_current_start: bool,
+}
+
+/// Read the first launch and latest progress together so a resumed run cannot inherit stale
+/// measurements. Match the helper's handle, provider identity, own run and carrier.
+pub(super) fn helper_heads(
+    reader: &Connection,
+    session_id: &SessionId,
+    read_bound: i64,
+) -> rusqlite::Result<HashMap<ChildHandle, HelperHead>> {
+    let mut statement = reader.prepare_cached(&SELECT_HELPER_HEADS_SQL)?;
+    let mut rows = statement.query(named_params! {
+        "@session_id": session_id.text().as_str(), "@read_bound": read_bound,
+    })?;
+    let mut heads: HashMap<_, HelperHead> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let head = heads
+            .entry(text_column(row, 0, read_child_handle)?)
+            .or_default();
+        if row.get::<_, String>(2)? == SessionEventType::AgentSubagentStarted.as_str() {
+            let start = text_column(row, 3, |text| {
+                serde_json::from_str::<SubagentLifecyclePayload>(&text)
+                    .map_err(StoredJsonFault::from)
+            })?;
+            if head.task.is_none() {
+                head.task = start.task;
+            }
+            if start.is_launch
+                && head.launch.is_none()
+                && let Some(call_id) = start.parent_tool_call_id
+            {
+                head.launch = Some(HelperLaunch {
+                    run_id: start.run_id,
+                    call_id,
+                    source_epoch: start.source_epoch,
+                });
+            }
+            if start.child_run_id == Some(run_id_column(row, 1)?) {
+                head.has_current_start = true;
+                head.progress = None;
+            }
+        } else if head.has_current_start {
+            head.progress = Some(text_column(row, 3, |text| {
+                serde_json::from_str::<SubagentProgressPayload>(&text)
+                    .map_err(StoredJsonFault::from)
+            })?);
+        }
+    }
+    Ok(heads)
+}
 
 // Each listed run's tool calls, counted over the same rows as its tokens.
 static SELECT_TOOL_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -145,8 +255,8 @@ static SELECT_ADMITTED_ASKS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The five head reads, a message row's pieces, a piece's body and a run's structured answer.
-pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 8;
+/// The six head reads, a message row's pieces, a piece's body and a run's structured answer.
+pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 9;
 
 // The most UTF-8 bytes a result of `CHILD_RUN_RESULT_MAX_LEN` code points takes.
 const RESULT_MAX_BYTES: usize = CHILD_RUN_RESULT_MAX_LEN * 4;
@@ -326,12 +436,9 @@ impl HeadLog {
         })
     }
 
-    /// The tool calls `run_id` made, 0 where it made none.
-    pub(super) fn tool_count(&self, run_id: RunId) -> SafeInt<0> {
-        self.tool_counts
-            .get(&run_id)
-            .copied()
-            .unwrap_or(SafeInt::ZERO)
+    /// The tool calls recorded for `run_id`, absent without any observations.
+    pub(super) fn tool_count(&self, run_id: RunId) -> Option<SafeInt<0>> {
+        self.tool_counts.get(&run_id).copied()
     }
 
     /// What `run_id`'s newest call that recorded an action does, by its start, or by its end where

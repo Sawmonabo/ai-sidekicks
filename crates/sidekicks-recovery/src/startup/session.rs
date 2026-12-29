@@ -200,7 +200,7 @@ impl StartupRecovery {
         let rearmed = self
             .deps
             .restart_settle
-            .rearm_live(session_id, stop)
+            .rearm_live(session_id, is_under_stop, stop)
             .await?;
         let in_progress: Vec<RunId> = rearmed
             .in_progress

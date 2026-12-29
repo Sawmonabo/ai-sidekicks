@@ -703,6 +703,10 @@ impl ClaudeDriver {
         if messages.is_empty() {
             return Ok(TakenMessages::default());
         }
+        if params.helper.is_some() {
+            // A session file cannot attest to a helper's own hook receipt.
+            return Ok(TakenMessages::from_record(&messages, |_| false, false));
+        }
         let file = self.record_file(session_id).await?;
         let asked: Vec<String> = messages
             .iter()

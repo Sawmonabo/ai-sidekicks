@@ -310,7 +310,7 @@ pub(in crate::session) enum ReopenTarget<'a> {
     /// An attached helper from the saved or running tree.
     RestoreHelper(Option<&'a str>),
     /// A direct-input helper whose ancestry was checked on this dial.
-    ApprovedHelper(Option<&'a dyn AgentTreeLookup>),
+    DirectHelper(Option<&'a dyn AgentTreeLookup>),
 }
 
 impl CodexSessionRecord {
@@ -426,7 +426,7 @@ impl CodexSessionRecord {
                             check_owner(call.service, &self.inbound, thread_id, settings)?;
                             None
                         }
-                        ReopenTarget::RestoreHelper(_) | ReopenTarget::ApprovedHelper(_) => {
+                        ReopenTarget::RestoreHelper(_) | ReopenTarget::DirectHelper(_) => {
                             Reservation::restore_helper(self, connection, thread_id)?
                         }
                     };
@@ -451,7 +451,7 @@ impl CodexSessionRecord {
                             .await?;
                         }
                         hooks.confirm(connection, thread_id, &reply).await?;
-                        if matches!(target, ReopenTarget::ApprovedHelper(_))
+                        if matches!(target, ReopenTarget::DirectHelper(_))
                             && (settings.level != self.effective_level()
                                 || loaded_profile_fallback(&reply, settings).is_some())
                         {

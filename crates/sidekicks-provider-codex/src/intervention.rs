@@ -10,7 +10,8 @@
 //! Codex dropped as `canceled`. No shape check is made: the wire is additive, and a new member
 //! must not degrade every interrupt.
 
-use crate::run::control::CodexRunControl;
+use std::sync::Arc;
+
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
@@ -23,17 +24,29 @@ use sidekicks_provider::driver::run_control::{
     SteerTurnEndedError, WaitingMessage,
 };
 
+use crate::hooks::pause::CodexRunPauses;
+use crate::run::control::CodexRunControl;
+use crate::run::routes::CodexHelperRoute;
+
 /// A steer can name an exact turn or follow a task's original conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum CodexSteerTarget {
     /// A specific turn chosen before registration.
     Turn(String),
+    /// An admitted helper on its own exact turn and subscription.
+    Helper {
+        /// The route observed before registering the message.
+        route: Box<CodexHelperRoute>,
+        /// A newly armed hold stops the write as well.
+        pauses: Arc<CodexRunPauses>,
+        /// Only a continue may steer through the original held call.
+        held: bool,
+    },
     /// The native caller, even if the same session has since forked.
     Caller(sidekicks_contracts::session::id::SessionId),
 }
 
 /// One steer, as handed to the runtime.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexSteerRunRequest {
     /// The message's origin when the steer becomes a queued input.
     pub(crate) origin: sidekicks_provider::outbound_text::OutboundTextOrigin,
@@ -92,8 +105,27 @@ impl CodexRunControl {
                     )
                     .into());
                 };
-                if let Some(route) = self.dependencies.run_routes.helper_route(target_run_id) {
-                    if payload.requires_build {
+                let helper = self.dependencies.run_routes.helper_route(target_run_id);
+                if let Some(route) = &helper
+                    && (payload.requires_build
+                        || payload
+                            .expected_turn_id
+                            .as_ref()
+                            .is_some_and(|turn| Some(turn) != route.turn_id.as_ref()))
+                {
+                    return Err(SteerTurnEndedError {
+                        run_id: target_run_id,
+                    }
+                    .into());
+                }
+                let held = self
+                    .dependencies
+                    .helper_pauses
+                    .thread_paused_for(&target_run_id);
+                if let Some(route) = &helper
+                    && (held.is_some() || !route.can_steer_directly())
+                {
+                    if !route.has_hooks {
                         return Err(SteerTurnEndedError {
                             run_id: target_run_id,
                         }
@@ -106,10 +138,23 @@ impl CodexRunControl {
                         attachments,
                         skills,
                     };
-                    self.send_helper_messages(target_run_id, route, vec![message], payload.rank)
-                        .await?;
+                    self.send_helper_messages(
+                        target_run_id,
+                        route.clone(),
+                        vec![message],
+                        payload.rank,
+                    )
+                    .await?;
                     InterventionResultStatus::Applied
                 } else {
+                    let target = match helper {
+                        Some(route) => Some(CodexSteerTarget::Helper {
+                            route: Box::new(route),
+                            pauses: Arc::clone(&self.dependencies.helper_pauses),
+                            held: false,
+                        }),
+                        None => payload.expected_turn_id.map(CodexSteerTarget::Turn),
+                    };
                     let acknowledgment = self
                         .steer_run(CodexSteerRunRequest {
                             origin: payload.origin,
@@ -118,7 +163,7 @@ impl CodexRunControl {
                             content,
                             skills,
                             attachments,
-                            target: payload.expected_turn_id.map(CodexSteerTarget::Turn),
+                            target,
                             client_idempotency_key,
                         })
                         .await?;

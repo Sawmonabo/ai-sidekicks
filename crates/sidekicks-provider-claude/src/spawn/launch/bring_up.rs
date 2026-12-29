@@ -352,7 +352,8 @@ pub(crate) async fn bring_up_claude_process(
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
         !matches!(request.conversation, ClaudeConversationStart::Fork { .. });
-    let main = if request.turn_holds.is_some() {
+    let is_session = request.turn_holds.is_some();
+    let main = if is_session {
         selected_main(
             legs,
             spawn.config_sources,
@@ -461,10 +462,14 @@ pub(crate) async fn bring_up_claude_process(
         )
     };
     if let ClaudeControlRequest::Initialize {
-        disallowed_tools, ..
+        disallowed_tools,
+        forward_subagent_text,
+        ..
     } = &mut initialize
     {
         *disallowed_tools = private_rules;
+        // Only live conversations have a router that can bind each nested message.
+        *forward_subagent_text = is_session.then_some(true);
     }
     match configure(
         &process,

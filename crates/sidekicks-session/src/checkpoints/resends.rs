@@ -402,7 +402,6 @@ pub fn returned_draft(
     let bodies = messages
         .iter()
         .map(|resend| QueueMessageBody {
-            followup: None,
             bridge_task: None,
             agent_message: None,
             quota: None,

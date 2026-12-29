@@ -32,6 +32,7 @@ use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::discussion::{Discussion, Participant};
 use sidekicks_session::agent_tree::lookup::read_helper_by_subagent_id;
@@ -44,7 +45,7 @@ use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::{
-    HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
+    NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
@@ -56,14 +57,12 @@ use sidekicks_store::events::session::read::session_read_bound;
 use super::receipts::{SendKey, SendRequest};
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
-use crate::admission::agent::{
-    ChildContinuation, HelperParent, helper_followup, require_child_target,
-};
+use crate::admission::agent::{ChildContinuation, require_child_target};
 use crate::error::QueueError;
 use crate::read;
 use crate::recorder::{SendRoute, session_agent_queued};
+use crate::refusals::conversation_unavailable;
 use crate::refusals::queue_item_not_found;
-use crate::send::{QueueSendItem, QueueSendMessage, SendDestination, SendTarget};
 
 mod message;
 mod start;
@@ -86,7 +85,6 @@ struct ChildFollowup {
     previous: RunId,
     discussion: Option<Box<Discussion>>,
     release: Option<LimitRelease>,
-    helper: Option<Box<HelperFollowup>>,
     replaces: Option<QueueItemId>,
 }
 
@@ -101,7 +99,7 @@ impl RunQueue {
         self.steer_under_hold(hold, request, device_id, None).await
     }
 
-    /// Route a child's words once, preserving any limit end through parent forwarding.
+    /// Keep the exact child address through admission and any limit release.
     pub(super) async fn steer_under_hold(
         &self,
         hold: KeyHold<'_, SessionId>,
@@ -120,7 +118,7 @@ impl RunQueue {
             client_idempotency_key,
             replaces_queue_item_id,
         } = request;
-        if let Some(saved) = key.match_request(&self.pool, session_id, None).await? {
+        if let Some(saved) = key.read_for(&self.pool, session_id, true).await? {
             if saved.device_id.as_ref() != Some(&device_id) {
                 return Err(queue_item_not_found(saved.id).into());
             }
@@ -129,7 +127,7 @@ impl RunQueue {
         self.refuse_unchangeable(session_id).await?;
         let handle = child_handle.clone();
         let read_bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
-        let (mut run_id, mut state, provenance, node) = self
+        let (run_id, state, provenance, native) = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 if !session_exists(reader, &session_id)? {
@@ -162,7 +160,7 @@ impl RunQueue {
                         child.node.own_run_id,
                         child.state,
                         ChildRunProvenance::ProviderSubagent,
-                        Some(child.node),
+                        Some(child),
                     ))
                 } else {
                     None
@@ -178,7 +176,7 @@ impl RunQueue {
         {
             return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
         }
-        let mut resumes_held = state == RunState::Interrupted
+        let resumes_held = state == RunState::Interrupted
             && match provenance {
                 ChildRunProvenance::BridgeRun => true,
                 ChildRunProvenance::WorkflowStep => false,
@@ -186,79 +184,23 @@ impl RunQueue {
                     self.admission.has_held_helper(run_id).await?
                 }
             };
-        let needs_followup = match &node {
-            Some(node) if !state.is_terminal() => self
-                .providers
-                .lookup(&node.provider_name)?
-                .needs_helper_followup(run_id),
-            _ => false,
-        };
-        let mut target = child_queue_agent(&child_handle);
-        let mut helper = None;
-        if let Some(node) = node
-            && ((state.is_terminal() && !resumes_held) || needs_followup)
-        {
-            let Some((parent, driver)) = self.admission.helper_parent(&node).await? else {
-                return Err(QueueError::Child(Box::new(ChildRunControlError::Refused {
-                    reason: AgentChildRunControlRefusedReason::ProviderRefused,
-                })));
-            };
-            helper = Some(Box::new(helper_followup(
-                driver.as_ref(),
-                &node,
-                &content,
-                &parent,
-            )));
-            match parent {
-                HelperParent::Agent {
-                    agent_id,
-                    run_id: owner,
-                    state: status,
-                    can_continue,
-                } => {
-                    target = Some(agent_id);
-                    run_id = owner;
-                    state = status;
-                    resumes_held = state == RunState::Interrupted && can_continue;
-                }
-                HelperParent::Lead(provider_account_id) => {
-                    let mut body = QueueMessageBody::words(content);
-                    body.followup = helper;
-                    let message = QueueSendMessage {
-                        item_id: QueueItemId::try_from(mint_uuid_v7())
-                            .expect("a minted UUID is a queue item id"),
-                        destination: SendDestination::Addressed(provider_account_id),
-                        run_config: self.admission.lead_run_config(session_id).await?,
-                        body,
-                        client_idempotency_key: key,
-                    };
-                    let written = match replaces_queue_item_id {
-                        Some(id) => {
-                            Box::pin(self.sends.replace(&hold, id, message, device_id)).await?
-                        }
-                        None => {
-                            self.sends
-                                .send(
-                                    &hold,
-                                    QueueSendItem::person(message, device_id),
-                                    release.map(SendTarget::Limit),
-                                )
-                                .await?
-                        }
-                    };
-                    let held = self.delivery.is_lead_held(session_id);
-                    drop(hold);
-                    if let Some((id, run)) = written.resumes
-                        && !held
-                    {
-                        self.resume_paused_run(id, run.version, None).await;
-                    }
-                    return Ok(created_response_of(written.item));
-                }
-            }
-        }
+        let target = child_queue_agent(&child_handle);
         if state.is_terminal() && !resumes_held {
-            let target_agent_id = target.expect("a standalone queue names its agent");
+            if native.is_some() {
+                let item = child_message(
+                    session_id,
+                    run_id,
+                    child_handle,
+                    content,
+                    key.clone(),
+                    Some(device_id),
+                );
+                let saved = self
+                    .steer_idle_helper(hold, item, key, replaces_queue_item_id, release)
+                    .await?;
+                return Ok(created_response_of(saved));
+            }
+            let target_agent_id = target.ok_or_else(direct_input_unavailable)?;
             drop(hold);
             let request = AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
                 session_id,
@@ -276,12 +218,19 @@ impl RunQueue {
                         previous: run_id,
                         discussion: None,
                         release,
-                        helper,
                         replaces: replaces_queue_item_id,
                     }),
                 )
                 .await?;
             return Ok(created_response_of(saved));
+        }
+        if let Some(child) = native
+            && !self
+                .providers
+                .lookup(&child.node.provider_name)?
+                .can_steer_helper(run_id, OutboundTextOrigin::HumanText)
+        {
+            return Err(direct_input_unavailable());
         }
         let item = child_message(
             session_id,
@@ -290,7 +239,6 @@ impl RunQueue {
             content,
             key,
             Some(device_id),
-            helper,
         );
         let route = if resumes_held {
             SendRoute::InterruptedChild
@@ -332,6 +280,10 @@ impl RunQueue {
     }
 }
 
+fn direct_input_unavailable() -> QueueError {
+    conversation_unavailable(AgentChildRunControlRefusedReason::DirectInputUnavailable).into()
+}
+
 fn child_message(
     session_id: SessionId,
     run_id: RunId,
@@ -339,10 +291,8 @@ fn child_message(
     content: MessageContent,
     key: SendKey,
     device_id: Option<DeviceId>,
-    followup: Option<Box<HelperFollowup>>,
 ) -> NewQueueItem {
-    let mut message = QueueMessageBody::words(content);
-    message.followup = followup;
+    let message = QueueMessageBody::words(content);
     NewQueueItem {
         id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
         session_id,
@@ -616,15 +566,10 @@ impl RunQueue {
                     admitted_provider_account_id,
                 }))
             };
-            let (helper, replaces, release) = followup.map_or((None, None, None), |followup| {
-                (followup.helper, followup.replaces, followup.release)
-            });
-            let handle = helper.as_ref().map_or_else(
-                || agent_queue_handle(dispatch.agent.agent_id),
-                |helper| helper.child_handle.clone(),
-            );
-            let mut item =
-                child_message(session_id, run_id, handle, content, key, device_id, helper);
+            let (replaces, release) =
+                followup.map_or((None, None), |request| (request.replaces, request.release));
+            let handle = agent_queue_handle(dispatch.agent.agent_id);
+            let mut item = child_message(session_id, run_id, handle, content, key, device_id);
             let attempted = item.id;
             if let QueueItemBody::Message(message) = &mut item.body {
                 message.bridge_task = task.map(Box::new);
@@ -690,11 +635,6 @@ impl RunQueue {
                     .as_ref()
                     .and_then(child_queue_agent)
                     .is_some()
-                    || item
-                        .body
-                        .as_message()
-                        .and_then(|body| body.followup.as_ref())
-                        .is_some_and(|helper| !helper.through_lead)
             })
             .ok_or_else(|| queue_item_not_found(item.id))?;
         self.pool

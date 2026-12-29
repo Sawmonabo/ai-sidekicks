@@ -7,15 +7,11 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
+import { childUsageWords } from "#renderer/lib/child-run-words.js";
 import { parseInstant } from "#renderer/lib/instant.js";
 import { dateTimeFormatFor } from "#renderer/lib/intl-formatter-cache.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
-import {
-  formatCompactCount,
-  formatCount,
-  formatUsdMicros,
-  formatZonedDateTime,
-} from "#renderer/lib/wire/figures.js";
+import { formatCount, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { childControls, childConversation } from "#renderer/registries/transcript/child.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
@@ -32,6 +28,7 @@ import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 export function ChildRunView(props: {
   readonly context: PaneContextOf<"agents"> | undefined;
   readonly parentStore: SessionStore;
+  readonly steerFocus: React.RefObject<string | undefined>;
   readonly disclosure: ChildRunDisclosure;
   readonly row: ChildRunTreeRow;
   readonly runs: readonly ChildRunLink[];
@@ -44,6 +41,7 @@ export function ChildRunView(props: {
   const { row, rows, onOpen, disclosure, context } = props;
   const child = row.link;
   const { head, childRunId } = child;
+  const ask = head.ask ?? head.task;
   const turn = props.runs.findIndex((link) => link.childRunId === childRunId);
   const previousRun = props.runs[turn - 1];
   const nextRun = props.runs[turn + 1];
@@ -94,18 +92,34 @@ export function ChildRunView(props: {
   }, [live]);
   const [isFocused, setFocused] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const { steerFocus } = props;
+  const { childHandle } = child;
   useLayoutEffect(() => {
     const node = root.current;
     if (node === null) return;
     const active = node.ownerDocument.activeElement;
-    if (
+    const field = node.querySelector<HTMLTextAreaElement>("[data-child-steer]");
+    const resume = steerFocus.current === childHandle;
+    steerFocus.current = undefined;
+    if (resume && field && active === node.ownerDocument.body) {
+      field.focus({ preventScroll: true });
+    } else if (
       active === node.ownerDocument.body ||
       active?.getAttribute("data-open-child") === childRunId ||
-      node.closest(".meridian-pane--agents")?.contains(active)
+      (!node.contains(active) && node.closest(".meridian-pane--agents")?.contains(active))
     ) {
       node.focus({ preventScroll: true });
     }
-  }, [childRunId]);
+    // A resumed run replaces the view in the same commit. Never restore focus on
+    // a later visit or if the person left the field before this view closed.
+    return () => {
+      if (!node.querySelector("[data-child-steer]")?.matches(":focus")) return;
+      steerFocus.current = childHandle;
+      queueMicrotask(() => {
+        if (steerFocus.current === childHandle) steerFocus.current = undefined;
+      });
+    };
+  }, [childRunId, childHandle, steerFocus]);
   const isReading = page.status === "expanding" || page.status === "summarized";
   useEffect(() => {
     if (isFollowing && page.status === "expanded" && page.hasUnreadEntries) {
@@ -158,9 +172,9 @@ export function ChildRunView(props: {
             </HoverLabel>
           )}
         </div>
-        {head.ask === null ? null : (
-          <HoverLabel text={head.ask} textRole="visible-text">
-            <div className="meridian-child-runs__task">{head.ask}</div>
+        {ask === null ? null : (
+          <HoverLabel text={ask} textRole="visible-text">
+            <div className="meridian-child-runs__task">{ask}</div>
           </HoverLabel>
         )}
         {props.stopFailure === undefined ? null : (
@@ -172,8 +186,7 @@ export function ChildRunView(props: {
             provider,
             head.modelId,
             head.effort === undefined ? undefined : effortWord(head.effort),
-            formatCompactCount(head.tokens, locale) + (head.tokens === 1 ? " token" : " tokens"),
-            formatUsdMicros(head.spendUsdMicros),
+            childUsageWords(head, locale),
           ]
             .filter((part) => part !== undefined)
             .join(" · ")}

@@ -19,7 +19,7 @@ use crate::delivery::peer_arrival::{publish_peer_arrivals, read_peer_arrival};
 use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRow, ClaudeRowDelivery};
 use crate::delivery::streamed_blocks::ClaudeStreamedRun;
 use crate::delivery::turn_readings::is_claude_message_start;
-use crate::goals::endings::{GoalEndingInput, is_goal_line};
+use crate::goals::endings::GoalEndingInput;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::declarations::{ClaudeMcpToolCalls, ClaudeMessageUsageObservation};
 
@@ -74,7 +74,7 @@ impl ClaudeDeliveryStream {
             if let Some(refusal) = frame.refusal() {
                 readings.refusal = Some(refusal);
             }
-            let mut rows = read_claude_assistant_rows(
+            let rows = read_claude_assistant_rows(
                 frame,
                 session.session_id,
                 lead,
@@ -89,10 +89,6 @@ impl ClaudeDeliveryStream {
             readings
                 .turn_readings
                 .observe_calls(&rows, &readings.open_tool_calls);
-            // A goal line draws the goal row alone, never a message in the agent's own words.
-            if frame.text().is_some_and(is_goal_line) {
-                rows.retain(|row| !is_message(row));
-            }
             // A step is one message carrying a tool call, the unit Claude Code's own bound counts.
             let counts_step = rows.iter().any(is_tool_call)
                 && frame.provider_message_id().is_some_and(|message_id| {
@@ -264,13 +260,6 @@ impl ClaudeDeliveryStream {
             publisher.publish_turn_tasks(session.session_id, tasks);
         }
     }
-}
-
-fn is_message(row: &ClaudeMessageRow) -> bool {
-    matches!(
-        row.row,
-        ClaudeRow::Late(LateAppendableRow::AgentMessageSent(_))
-    )
 }
 
 fn is_tool_call(row: &ClaudeMessageRow) -> bool {

@@ -23,6 +23,8 @@ export interface ChildRunExpansion {
   readonly status: ChildRunExpansionStatus;
   /** The entries the expansion returned, in the order the daemon sent them. */
   readonly entries: readonly ProjectedSessionEvent[];
+  /** Prior runs of this native helper represented on this page. */
+  readonly earlierRunIds: readonly RunId[];
   readonly joinedThrough: EventCursor | undefined;
   readonly afterCursor: EventCursor | undefined;
   readonly nextCursor: EventCursor | undefined;
@@ -37,6 +39,7 @@ export interface ChildRunExpansion {
 /** The state a child run starts in: summarized, with nothing read and nothing wrong. */
 export const CHILD_RUN_SUMMARIZED: ChildRunExpansion = {
   status: "summarized",
+  earlierRunIds: [],
   entries: [],
   joinedThrough: undefined,
   afterCursor: undefined,
@@ -153,6 +156,7 @@ export class ChildRunExpansionState {
     }
     return {
       status: "expanded",
+      earlierRunIds: reply.value.earlierRunIds,
       afterCursor,
       joinedThrough: reply.value.joinedThrough,
       nextCursor: reply.value.nextCursor,

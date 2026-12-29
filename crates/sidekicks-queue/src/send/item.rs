@@ -182,16 +182,7 @@ pub(super) fn new_item(
         id,
         session_id,
         body,
-        child_handle: match item {
-            QueueSendItem::Message { message, .. } => message
-                .body
-                .followup
-                .as_ref()
-                .map(|followup| followup.child_handle.clone()),
-            QueueSendItem::Review { .. }
-            | QueueSendItem::Compaction { .. }
-            | QueueSendItem::PlanMessage { .. } => None,
-        },
+        child_handle: None,
         target_run_id: run_id,
         device_id,
         client_idempotency_key: Some(client_idempotency_key.id.clone()),

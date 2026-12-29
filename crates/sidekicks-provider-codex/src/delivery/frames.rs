@@ -145,6 +145,8 @@ pub(crate) struct CodexFrameDeliveryDependencies {
 /// be told of once the frames are delivered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexTakenMessage {
+    /// An admitted native helper owns this echo independently of the lead's turns.
+    pub(crate) helper: Option<RunId>,
     /// The queue item whose message Codex took.
     pub(crate) message_id: QueueItemId,
     /// The turn it went into.

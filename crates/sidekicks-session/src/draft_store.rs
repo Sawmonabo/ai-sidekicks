@@ -427,7 +427,7 @@ pub fn returned_messages_statement(
     ))
 }
 
-/// An Edit goes back to the item's actual composer even when a parent delivered the steer.
+/// An Edit goes back to the original queue item's composer.
 pub fn edited_message_statement(
     item: &QueueItemRecord,
     message: &QueueMessageBody,

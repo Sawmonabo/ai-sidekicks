@@ -211,10 +211,9 @@ pub enum ContinueAnswer {
         /// The answers, one line each.
         answer: String,
     },
-    /// A paused run the person continued, the lead or a helper, with the words that waited for
-    /// it.
+    /// A paused run the person continued. Helpers receive their own messages directly.
     Continued {
-        /// The waiting messages' words, each file a line naming its path; `None` with none.
+        /// The lead's own waiting words and file paths, absent for helpers.
         words: Option<String>,
     },
 }
@@ -251,8 +250,8 @@ impl HeldRunContinue {
 }
 
 /// The text a driver sends the held lead to continue it: one line naming what was asked and the
-/// answer for each entry, a helper's entry closed by `ask_helper_again`, the driver's own sentence
-/// asking the lead to continue that helper, and one line for each timed fire that never ran.
+/// answer for each entry, and one line for each timed fire that never ran. Only a helper's
+/// orphaned question or approval requires the lead to ask it again.
 pub fn compose_continuation_text(
     held_run_continue: &HeldRunContinue,
     ask_helper_again: impl Fn(&SubagentId) -> String,
@@ -301,23 +300,21 @@ pub fn compose_continuation_text(
                 sentence(answer)
             ),
             ContinueAnswer::Continued { words } => {
-                let (paused, continued) = if entry.subagent_id.is_none() {
-                    ("You were paused".to_owned(), "you")
+                if entry.run_id != held_run_continue.lead_run_id || entry.subagent_id.is_some() {
+                    format!("{asker} was paused, and the person continued it.")
+                } else if let Some(words) = words {
+                    format!(
+                        "You were paused, and the person continued you with: {}",
+                        sentence(words)
+                    )
                 } else {
-                    (format!("{asker} was paused"), "it")
-                };
-                words.as_ref().map_or_else(
-                    || format!("{paused}, and the person continued {continued}."),
-                    |words| {
-                        format!(
-                            "{paused}, and the person continued {continued} with: {}",
-                            sentence(words)
-                        )
-                    },
-                )
+                    "You were paused, and the person continued you.".to_owned()
+                }
             }
         };
-        if let Some(subagent_id) = &entry.subagent_id {
+        if let Some(subagent_id) = &entry.subagent_id
+            && !matches!(entry.answer, ContinueAnswer::Continued { .. })
+        {
             line.push(' ');
             line.push_str(&ask_helper_again(subagent_id));
         }

@@ -5,8 +5,8 @@
 //! per model, the message whose turn it ends, command transitions, the `system/init` declaration
 //! with its MCP servers and memory stores, a later whole `/` list, the compaction boundary, and a
 //! start-up hook's start or end. The frame is untrusted, so it is read once into a struct naming
-//! only these members, each leniently: an absent or malformed one reads as absent, and every other
-//! member is skipped unread. A `result`'s cost per model is its `model_usage_since_last_result`,
+//! only these members. Malformed routing identities reject the frame. Other malformed members
+//! read as absent. A `result`'s cost per model is its `model_usage_since_last_result`,
 //! each model's counts and cost since the process's previous result. Only the pricing identity
 //! for that same model is read from `modelUsage`, whose totals can include earlier sessions.
 
@@ -20,6 +20,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::McpToolName;
+use sidekicks_contracts::run::queue::MessageContent;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::command_sandbox::{SandboxReadiness, SandboxRefusal};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
@@ -39,9 +41,9 @@ use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::declarations::{
     ClaudeCommandDrop, ClaudeCommandLifecycle, ClaudeCommandState,
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
-    ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperTaskRuns,
-    ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts,
-    ClaudeMessageUsageObservation, ClaudeModelCost,
+    ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeHelperCounts,
+    ClaudeHelperTaskRuns, ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls,
+    ClaudeMessageRequestFacts, ClaudeMessageUsageObservation, ClaudeModelCost,
 };
 use crate::spawn::launch::initialize_reply::{ClaudeCommandRows, read_command_rows};
 use crate::tools::normalize_claude_mcp_server_init_census;
@@ -72,9 +74,9 @@ pub(crate) struct ClaudeStreamFrameRead {
     subtype: Option<String>,
     #[serde(rename = "permissionMode", default, deserialize_with = "read_lenient")]
     permission_mode: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    #[serde(default)]
     agent_id: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    #[serde(default)]
     parent_tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     user_message_uuid: Option<String>,
@@ -83,19 +85,25 @@ pub(crate) struct ClaudeStreamFrameRead {
     #[serde(default, deserialize_with = "read_lenient")]
     state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     task_id: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    #[serde(default)]
     task_type: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    #[serde(default)]
     run_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    tasks: Option<LenientList<ClaudeListedTask>>,
-    #[serde(default, deserialize_with = "read_lenient")]
+    tasks: Option<LenientList<LenientElement<ClaudeListedTask>>>,
+    #[serde(default)]
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     parent_task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     subagent_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    prompt: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     is_backgrounded: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -235,6 +243,14 @@ struct ClaudeAgentResult {
     agent_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     status: Option<String>,
+    #[serde(rename = "totalTokens", default, deserialize_with = "read_lenient")]
+    total_tokens: Option<u64>,
+    #[serde(
+        rename = "totalToolUseCount",
+        default,
+        deserialize_with = "read_lenient"
+    )]
+    tool_uses: Option<u64>,
 }
 
 // The memory store folders a `system/init` frame names.
@@ -267,6 +283,10 @@ struct ClaudeTaskPatch {
 // A message's or a turn's token counts, each member as sent, and what prices a message's request.
 #[derive(Deserialize)]
 struct ClaudeTokenUsage {
+    #[serde(default, deserialize_with = "read_lenient")]
+    total_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    tool_uses: Option<u64>,
     #[serde(default)]
     input_tokens: Option<Box<RawValue>>,
     #[serde(default)]
@@ -397,14 +417,19 @@ impl ClaudeStreamFrameRead {
             .or_else(|| SandboxReadiness::refused(reason).reason())
     }
 
-    /// Reads one output line's text; `None` when it is not a JSON object, which is no frame.
+    /// Read a frame only when its caller and invocation can be routed safely.
     pub(crate) fn read(text: &str) -> Option<Self> {
         let mut deserializer = serde_json::Deserializer::from_str(text);
         let mut frame = <Self as Lenient>::read(&mut deserializer).ok()??;
         deserializer.end().ok()?;
-        // Use the same helper identity for immediate observations and later routing.
-        frame.agent_id = filter_non_empty(frame.agent_id);
-        frame.parent_tool_use_id = filter_non_empty(frame.parent_tool_use_id);
+        // Null is the lead. A supplied blank id must never fall back to the lead
+        // or to the unnumbered invocation of a different task.
+        if [&frame.agent_id, &frame.parent_tool_use_id, &frame.run_id]
+            .into_iter()
+            .any(|id| id.as_ref().is_some_and(|s| s.trim().is_empty()))
+        {
+            return None;
+        }
         if frame.resets_conversation() {
             frame.subtype = None;
         }
@@ -501,7 +526,7 @@ impl ClaudeStreamFrameRead {
     /// `agent_id`, the id its `task_started` registered. A frame naming only the parent call
     /// needs that registration to identify the helper. A `result` reports its turn's own
     /// `usage`. Routing folds it into the thread's sum of its messages.
-    pub(crate) fn into_observation(self) -> ClaudeInboundFrameObservation {
+    pub(crate) fn into_observation(mut self) -> ClaudeInboundFrameObservation {
         let frame_kind =
             compose_claude_wire_frame_kind(self.frame_type(), self.subtype.as_deref()).into_owned();
         let cumulative_usage = is_claude_result_frame_kind(&frame_kind)
@@ -530,6 +555,18 @@ impl ClaudeStreamFrameRead {
             {
                 filter_non_empty(output.agent_id.clone())
             }
+            _ => None,
+        };
+        let helper_counts = match frame_kind.as_str() {
+            "system/task_progress" | "system/task_notification" if helper_task_runs.is_some() => {
+                self.usage
+                    .as_ref()
+                    .and_then(|usage| helper_counts(usage.total_tokens, usage.tool_uses))
+            }
+            "user" if completed_helper_id.is_some() => self
+                .tool_use_result
+                .as_ref()
+                .and_then(|result| helper_counts(result.total_tokens, result.tool_uses)),
             _ => None,
         };
         let answered_call_ids = results
@@ -602,6 +639,7 @@ impl ClaudeStreamFrameRead {
             backgrounded_helper_id,
             answered_call_ids,
             completed_helper_id,
+            helper_counts,
             message_call_ids,
             mcp_tool_calls,
             invalid_mcp_servers,
@@ -656,12 +694,7 @@ impl ClaudeStreamFrameRead {
     fn read_helper_task_runs(&self, frame_kind: &str) -> Option<ClaudeHelperTaskRuns> {
         match frame_kind {
             "system/background_tasks_changed" => Some(ClaudeHelperTaskRuns::Listed(
-                self.tasks
-                    .as_ref()?
-                    .0
-                    .iter()
-                    .filter_map(ClaudeListedTask::helper_run)
-                    .collect(),
+                ClaudeListedTask::helper_runs(&self.tasks.as_ref()?.0)?,
             )),
             "system/task_started"
             | "system/task_updated"
@@ -669,23 +702,21 @@ impl ClaudeStreamFrameRead {
             | "system/task_notification"
                 if self.may_name_helper() =>
             {
-                let terminal = match (
-                    frame_kind,
-                    self.patch
-                        .as_ref()
-                        .and_then(|patch| patch.status.as_deref()),
-                ) {
-                    ("system/task_updated", Some("completed")) => {
-                        Some(ClaudeHelperOutcome::Completed)
-                    }
-                    ("system/task_updated", Some("failed")) => Some(ClaudeHelperOutcome::Failed),
-                    ("system/task_updated", Some("killed")) => Some(ClaudeHelperOutcome::Stopped),
+                let status = (frame_kind == "system/task_updated")
+                    .then(|| self.patch.as_ref()?.status.as_deref())
+                    .flatten();
+                let terminal = match status {
+                    Some("completed") => Some(ClaudeHelperOutcome::Completed),
+                    Some("failed") => Some(ClaudeHelperOutcome::Failed),
+                    Some("killed") => Some(ClaudeHelperOutcome::Stopped),
                     _ => None,
                 };
                 Some(ClaudeHelperTaskRuns::Event {
                     task_id: filter_non_empty(self.task_id.clone())?,
+                    call_id: self.tool_use_id.clone(),
                     run_id: filter_non_empty(self.run_id.clone()),
                     terminal,
+                    clears_terminal: matches!(status, Some("pending" | "running" | "paused")),
                 })
             }
             _ => None,
@@ -694,18 +725,27 @@ impl ClaudeStreamFrameRead {
 
     // A helper's start from its `task_started`, and its end from the `task_notification` of the
     // task the frame names; a background command's task reads as no helper.
-    fn read_helper_lifecycle(&self, frame_kind: &str) -> Option<ClaudeSubagentLifecycleSignal> {
+    fn read_helper_lifecycle(&mut self, frame_kind: &str) -> Option<ClaudeSubagentLifecycleSignal> {
         let subagent_id = filter_non_empty(self.task_id.clone())?;
         if !self.may_name_helper() {
             return None;
         }
         let signal = match frame_kind {
             "system/task_started" => ClaudeSubagentSignal::SubagentStart,
-            "system/task_notification" => ClaudeSubagentSignal::SubagentStop,
+            "system/task_notification" => {
+                ClaudeHelperOutcome::notification(self.status.as_deref()?)?;
+                ClaudeSubagentSignal::SubagentStop
+            }
             _ => return None,
+        };
+        let words = |text: Option<String>| {
+            text.filter(|_| signal == ClaudeSubagentSignal::SubagentStart)
+                .and_then(|s| MessageContent::new(s).ok())
         };
         Some(ClaudeSubagentLifecycleSignal {
             signal,
+            task: words(self.description.take()),
+            prompt: words(self.prompt.take()),
             is_declared_helper: self.task_type.as_deref() == Some(CLAUDE_HELPER_TASK_TYPE),
             prior_outcome: None,
             backgrounded: None,
@@ -749,6 +789,14 @@ pub(super) fn mcp_tool_calls<'a>(
         }
     }
     joined
+}
+
+// A snapshot needs both native counters. Neither an absent nor an invalid count means zero.
+fn helper_counts(tokens: Option<u64>, tools: Option<u64>) -> Option<ClaudeHelperCounts> {
+    Some(ClaudeHelperCounts {
+        tokens: SafeInt::new(tokens?)?,
+        tools: SafeInt::new(tools?)?,
+    })
 }
 
 // The counts a message's or a turn's `usage` carries; `None` where it carries none.

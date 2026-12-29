@@ -2,10 +2,10 @@
 //! parent, carries the child's summary: its state and why it failed, the events the daemon holds
 //! for it through the read's head, and whether those are all of them, counted for every child of a
 //! page in one statement. `transcript.childRun.expand` reads one child's rows as a window of their
-//! own: its events, the events filed under it, and its own children's creation rows, live or
-//! finished alike.
+//! own, through the requested run. A provider helper keeps its previous runs on the same handle.
+//! Each run retains its own attribution, interventions and child creation rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::LazyLock;
 
@@ -26,15 +26,16 @@ use sidekicks_contracts::transcript::child_run_summary::{
 };
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_READ_LIMIT_MAX;
 use sidekicks_contracts::transcript::operations::{
-    ReadEntries, TranscriptChildRunExpandContinuing, TranscriptChildRunExpandRequest,
-    TranscriptChildRunExpandResponse, TranscriptChildRunExpandTerminal,
+    EarlierRunIds, ReadEntries, TranscriptChildRunExpandContinuing,
+    TranscriptChildRunExpandRequest, TranscriptChildRunExpandResponse,
+    TranscriptChildRunExpandTerminal,
 };
 use sidekicks_contracts::transcript::row::TranscriptReadRow;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::{SafeInt, count_bound};
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, readable_event_sql, resolve_event_cursor,
 };
@@ -52,6 +53,30 @@ use crate::transcript::window::{
 /// The payload member of an `agent.run.queued` that names the run it is a child of.
 const PARENT_RUN_ID_PAYLOAD_KEY: &str = "parentRunId";
 
+// The immutable child handle survives provider aliases, new parents and repeated launches.
+// An older expansion stops at the requested invocation even if the helper has since resumed.
+static EARLIER_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT earlier.run_id
+           FROM session_events AS anchor
+           JOIN session_events AS earlier
+             ON earlier.session_id = anchor.session_id AND earlier.type = anchor.type
+            AND earlier.sequence < anchor.sequence AND earlier.run_id <> anchor.run_id
+            AND json_extract(earlier.payload, '$.reachedBy') = '{helper}'
+            AND json_extract(anchor.payload, '$.reachedBy') = '{helper}'
+            AND json_extract(earlier.payload, '$.providerChild.childHandle')
+                = json_extract(anchor.payload, '$.providerChild.childHandle')
+            AND json_extract(earlier.payload, '$.providerChild.provider')
+                = json_extract(anchor.payload, '$.providerChild.provider')
+          WHERE anchor.session_id = @session_id AND anchor.run_id = @run_id
+            AND anchor.type = '{queued}' AND {anchor} AND {earlier}",
+        queued = SessionEventType::AgentRunQueued.as_str(),
+        helper = <&'static str>::from(ChildRunProvenance::ProviderSubagent),
+        anchor = readable_event_sql("anchor"),
+        earlier = readable_event_sql("earlier"),
+    )
+});
+
 // A run's rows: its own events, the events filed under it, and its children's creation rows, each
 // a search of its own index, merged in log order. Some reports name only an agent.
 // File it with that agent's newest run at the report, skipping helpers that share its process.
@@ -65,17 +90,19 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
     let readable_start = readable_event_sql("start");
     let readable_report = readable_event_sql("report");
     format!(
-        "SELECT {SELECTED_COLUMNS} FROM (
+        "WITH own(run_id) AS (SELECT @run_id UNION ALL {earlier})
+         SELECT {SELECTED_COLUMNS} FROM (
          SELECT * FROM session_events
-          WHERE session_id = @session_id AND run_id = @run_id AND sequence > @after_position
+          WHERE session_id = @session_id AND run_id IN own AND sequence > @after_position
          UNION ALL
          SELECT * FROM session_events
-          WHERE session_id = @session_id AND target_run_id = @run_id
-            AND sequence > @after_position
+          WHERE session_id = @session_id AND target_run_id IN own
+            AND run_id IS NULL AND sequence > @after_position
          UNION ALL
          SELECT * FROM session_events
           WHERE session_id = @session_id AND type = '{queued}' AND sequence > @after_position
-            AND run_id IN (SELECT run_id FROM runs WHERE parent_run_id = @run_id)
+            AND run_id IN (SELECT run_id FROM runs WHERE parent_run_id IN own)
+            AND run_id NOT IN own
          UNION ALL
          SELECT * FROM session_events AS report
           WHERE report.session_id = @session_id
@@ -98,6 +125,7 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
       LIMIT @limit",
         readable_event_sql("event"),
         row_condition_sql("event"),
+        earlier = *EARLIER_RUNS_SQL,
     )
 });
 
@@ -111,7 +139,7 @@ static CHILD_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
                 AND held.sequence <= @head AND NOT {held_part}),
             (SELECT count(*) FROM session_events AS event
               WHERE event.session_id = @session_id AND event.run_id = runs.run_id
-                AND event.sequence <= @head AND {readable} AND NOT {event_part})
+                AND event.sequence <= @head AND {readable} AND NOT {event_part}), runs.parent_run_id
        FROM runs
       WHERE runs.run_id IN (SELECT value FROM json_each(@run_ids))",
         failure_cause = *RUN_FAILURE_CAUSE_SQL,
@@ -122,11 +150,12 @@ static CHILD_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // Each child's state alone, read when its events or causes could not be counted.
-const CHILD_STATES_SQL: &str =
-    "SELECT run_id, state FROM runs WHERE run_id IN (SELECT value FROM json_each(@run_ids))";
+const CHILD_STATES_SQL: &str = "SELECT run_id, state, parent_run_id FROM runs WHERE run_id IN (SELECT value FROM json_each(@run_ids))";
 
 /// A child's state and its events through a head, as one count read them.
 pub(crate) struct ChildCount {
+    // The live projection includes a late correction to a nested helper's original parent.
+    parent_run_id: Option<RunId>,
     /// The child's state.
     pub(crate) state: RunState,
     /// The cause its newest readable `agent.run.failed` recorded, while it reads `failed`.
@@ -210,7 +239,7 @@ where
         };
         let summary = ChildRunSummary {
             run_id,
-            parent_run_id,
+            parent_run_id: count.parent_run_id.unwrap_or(parent_run_id),
             state: count.state,
             failure_cause: count.failure_cause.clone(),
             event_count: SafeInt::new(count.readable).expect("an event count is a safe integer"),
@@ -248,6 +277,7 @@ pub(crate) fn read_child_counts(
                     Ok((
                         row.get::<_, String>(0)?,
                         ChildCount {
+                            parent_run_id: optional_text_column(row, 2, |text| RunId::new(&text))?,
                             state: text_column(row, 1, closed_word)?,
                             failure_cause: None,
                             total: 0,
@@ -271,7 +301,7 @@ fn count_child_events(
     head: i64,
     read_bound: i64,
 ) -> rusqlite::Result<HashMap<String, ChildCount>> {
-    let rows: Vec<(String, RunState, Option<String>, i64, i64)> = reader
+    reader
         .prepare_cached(&CHILD_COUNTS_SQL)?
         .query_map(
             named_params! {
@@ -281,32 +311,23 @@ fn count_child_events(
                 "@read_bound": read_bound,
             },
             |row| {
-                Ok((
-                    row.get(0)?,
-                    text_column(row, 1, closed_word)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
+                let run_id = row.get::<_, String>(0)?;
+                let cause = row.get::<_, Option<String>>(2)?;
+                let cause =
+                    FailureCauseRead::of(&run_id, cause.map(|text| serde_json::from_str(&text)));
+                let count = ChildCount {
+                    state: text_column(row, 1, closed_word)?,
+                    is_cause_readable: cause.is_readable,
+                    failure_cause: cause.cause,
+                    total: row.get(3)?,
+                    readable: row.get(4)?,
+                    parent_run_id: optional_text_column(row, 5, |text| RunId::new(&text))?,
+                    is_counted: true,
+                };
+                Ok((run_id, count))
             },
         )?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows
-        .into_iter()
-        .map(|(run_id, state, cause, total, readable)| {
-            let cause =
-                FailureCauseRead::of(&run_id, cause.map(|text| serde_json::from_str(&text)));
-            let count = ChildCount {
-                state,
-                is_cause_readable: cause.is_readable,
-                failure_cause: cause.cause,
-                total: u64::try_from(total).expect("a count is not negative"),
-                readable: u64::try_from(readable).expect("a count is not negative"),
-                is_counted: true,
-            };
-            (run_id, count)
-        })
-        .collect())
+        .collect()
 }
 
 fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) {
@@ -318,7 +339,49 @@ fn set_child_run_summary(row: &mut TranscriptReadRow, summary: ChildRunSummary) 
     *slot = Some(summary);
 }
 
-/// Reads one page of `request`'s child run's rows on `reader`, oldest first, each child-creation
+// At most one owner per returned row. A nested child's summary names its owner as its parent.
+fn named_runs(rows: &[TranscriptReadRow]) -> HashSet<RunId> {
+    rows.iter()
+        .flat_map(|row| {
+            row.run_id()
+                .copied()
+                .into_iter()
+                .chain(row.child_run_summary().map(|child| child.parent_run_id))
+        })
+        .collect()
+}
+
+// Only send earlier runs that occur on this page. Check their membership against the same
+// readable starts used to select rows, so a nested child's creation never makes it an owner.
+fn earlier_runs(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+    read_bound: i64,
+    rows: &[TranscriptReadRow],
+) -> rusqlite::Result<Vec<RunId>> {
+    static NAMED_EARLIER_RUNS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{} AND earlier.run_id IN (SELECT value FROM json_each(@named)) ORDER BY earlier.sequence",
+            *EARLIER_RUNS_SQL,
+        )
+    });
+    let named = serde_json::to_string(&named_runs(rows)).expect("run ids serialize");
+    reader
+        .prepare_cached(&NAMED_EARLIER_RUNS)?
+        .query_map(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+                "@read_bound": read_bound,
+                "@named": named,
+            },
+            |row| text_column(row, 0, |text| RunId::new(&text)),
+        )?
+        .collect()
+}
+
+/// Reads one page of `request`'s child conversation on `reader`, oldest first, each child-creation
 /// row among them summarized as of `observed_at`, each reply cut into blocks by `parse` and each
 /// native task-list call omitted.
 /// `read_damaged_from_sequence` answers where a damaged session's reads stop. Fails with
@@ -359,6 +422,7 @@ where
                 run_id,
                 parent_run_id,
                 state: run.state,
+                earlier_run_ids: EarlierRunIds::new(Vec::new()).expect("an empty page has no runs"),
                 entries: ReadEntries::new(Vec::new()).expect("an empty page is a page"),
                 has_more: False::default(),
                 next_cursor: None,
@@ -409,14 +473,31 @@ where
         observed_at,
     )?;
     let projected_count = rows.len();
+    let mut earlier = if run.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
+        earlier_runs(
+            reader,
+            session_id,
+            run_id,
+            reads.read_bound(&session_id, None),
+            &rows,
+        )?
+    } else {
+        Vec::new()
+    };
+    let earlier_bytes = json_utf8_byte_length(&earlier).expect("run ids serialize");
     let page_count = count_entries_fitting_one_frame(
         &rows,
         TRANSCRIPT_READ_LIMIT_MAX,
-        PAGE_MAX_BYTES,
+        PAGE_MAX_BYTES.saturating_sub(earlier_bytes),
         json_utf8_byte_length,
     )
     .expect("a transcript row serializes");
     rows.truncate(page_count);
+    if !earlier.is_empty() && page_count < projected_count {
+        let named = named_runs(&rows);
+        earlier.retain(|id| named.contains(id));
+    }
+    let earlier_run_ids = EarlierRunIds::new(earlier).expect("a row names at most one own run");
     snapshot.commit()?;
     let joined_through = cursor_at(head);
     if page_count < projected_count || has_later {
@@ -434,6 +515,7 @@ where
                 run_id,
                 parent_run_id,
                 state: run.state,
+                earlier_run_ids,
                 entries: ReadEntries::new(rows).expect("a page holds at most limit rows"),
                 has_more: True::default(),
                 next_cursor: cursor_at(i64::from(continues_after)),
@@ -446,6 +528,7 @@ where
             run_id,
             parent_run_id,
             state: run.state,
+            earlier_run_ids,
             entries: ReadEntries::new(rows).expect("a page holds at most limit rows"),
             has_more: False::default(),
             next_cursor: Some(cursor_at(head.max(after_position))),

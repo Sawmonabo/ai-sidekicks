@@ -51,7 +51,7 @@ pub(crate) fn register_child_run_controls(
                         return Ok::<_, Box<dyn Error + Send + Sync>>(None);
                     }
                     let spend = read_session_spend(&snapshot, &session_id)?;
-                    let tree = read_agent_tree(&snapshot, &session_id, bound, &spend.agent_spend)?;
+                    let tree = read_agent_tree(&snapshot, &session_id, bound, &spend)?;
                     snapshot.commit()?;
                     Ok(Some(tree))
                 })

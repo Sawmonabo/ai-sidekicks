@@ -6,7 +6,7 @@
 //! the daemon's side halts it as the daemon's own, in the recovery status the Runtime page shows; a
 //! failure after the provider carried the continue, its settle's or the reconcile's, leaves the run
 //! running as the provider has it. A paused helper the person continued under a lead the restart
-//! holds is such an answer: its kept messages go into the lead's continue as its words. A held lead
+//! holds can free that lead, keeping its own messages for direct delivery. A held lead
 //! the person continued waits for the answer that frees it, its kept messages going into that
 //! continue as its words. A failed continue moves the helper and the held lead back to `paused`,
 //! their messages left waiting for the person's next continue; where the held lead could not be
@@ -50,7 +50,7 @@ pub trait HaltedRunRecord: Send + Sync {
 impl RunQueue {
     /// Continues `session_id`'s lead, on a task the queue's stop waits for, once no undo or
     /// compaction holds it, with the answers the person gave while the daemon's restart held it
-    /// and the words each paused run the person continued kept, moving `run_id` back to `waiting`
+    /// and the lead's own waiting words, moving `run_id` back to `waiting`
     /// and halting it where the continue fails before the provider carried it.
     pub fn continue_after_answer(
         &self,
@@ -97,7 +97,7 @@ impl RunQueue {
                 trigger: Some((run_id, waiting.clone())),
                 waits: OnceLock::new(),
                 hand: OnceLock::new(),
-                kept: Box::new(move || Box::pin(delivery.kept_words(session_id))),
+                kept: Box::new(move |lead| Box::pin(delivery.kept_input(session_id, lead))),
                 messages: delivery,
             };
             let receipt = queue

@@ -121,8 +121,26 @@ pub struct SessionSpend {
     pub committed: UsdMicros,
     /// Each agent the session's priced rows reach, its own spend and its subtree's.
     pub agent_spend: Vec<AgentSpend>,
+    // The budget attributes zero to members reached only through descendants.
+    // Preserve the difference between that and a priced zero for each entry.
+    has_own_price: Vec<bool>,
     /// The same figures by provider and account in order of first use.
     pub providers: Vec<SessionCostReceiptProvider>,
+}
+
+impl SessionSpend {
+    /// A member's own measured cost, including a priced zero.
+    pub(crate) fn own_spend(
+        &self,
+        is_member: impl Fn(&AgentTreeMember) -> bool,
+    ) -> Option<UsdMicros> {
+        self.agent_spend
+            .iter()
+            .zip(&self.has_own_price)
+            .find_map(|(entry, priced)| {
+                (*priced && is_member(&entry.agent)).then_some(entry.own_usd_micros)
+            })
+    }
 }
 
 /// Why a session's spend was not folded.
@@ -134,6 +152,13 @@ pub enum SessionSpendReadError {
     /// A total is past what the wire carries.
     #[error("a spend total is past 2^53 - 1")]
     FigureOutOfRange,
+}
+
+// A priced subtree can have no price at its root.
+#[derive(Clone, Copy, Default)]
+struct MemberCost {
+    own: Option<u64>,
+    subtree: u64,
 }
 
 // One run as the fold walks it: its parent and the place in the members' list of the member it
@@ -222,7 +247,7 @@ pub fn read_session_spend(
     let mut committed = 0;
     // Each member's own and subtree totals by its place in the members' list, `None` until a
     // priced row reaches it.
-    let mut totals: Vec<Option<(u64, u64)>> = vec![None; runs.members.len()];
+    let mut totals: Vec<Option<MemberCost>> = vec![None; runs.members.len()];
     while let Some(row) = rows.next()? {
         let provider_name = text_column(row, 2, closed_word)?;
         let index = providers
@@ -294,8 +319,9 @@ pub fn read_session_spend(
                 // Own spend only for the member of the row's own run.
                 let is_own = walked.len() == 1;
                 reached.push(member);
-                let (own, subtree) = totals[member].get_or_insert((0, 0));
+                let MemberCost { own, subtree } = totals[member].get_or_insert_default();
                 if is_own {
+                    let own = own.get_or_insert(0);
                     *own = own
                         .checked_add(figure)
                         .ok_or(SessionSpendReadError::FigureOutOfRange)?;
@@ -307,22 +333,23 @@ pub fn read_session_spend(
             next = run.parent_run_id;
         }
     }
-    let agent_spend = runs
-        .members
-        .into_iter()
-        .zip(totals)
-        .filter_map(|(agent, total)| total.map(|(own, subtree)| (agent, own, subtree)))
-        .map(|(agent, own, subtree)| {
-            Ok(AgentSpend {
-                agent,
-                own_usd_micros: usd_micros(own)?,
-                subtree_usd_micros: usd_micros(subtree)?,
-            })
-        })
-        .collect::<Result<Vec<_>, SessionSpendReadError>>()?;
+    let mut agent_spend = Vec::new();
+    let mut has_own_price = Vec::new();
+    for (agent, cost) in runs.members.into_iter().zip(totals) {
+        let Some(MemberCost { own, subtree }) = cost else {
+            continue;
+        };
+        agent_spend.push(AgentSpend {
+            agent,
+            own_usd_micros: usd_micros(own.unwrap_or(0))?,
+            subtree_usd_micros: usd_micros(subtree)?,
+        });
+        has_own_price.push(own.is_some());
+    }
     Ok(SessionSpend {
         committed: usd_micros(committed)?,
         agent_spend,
+        has_own_price,
         providers,
     })
 }
@@ -469,14 +496,12 @@ mod tests {
         assert_eq!(spend_of(&spend, &lead).subtree_usd_micros, usd(1_500));
         assert_eq!(spend.committed, usd(1_500));
         let read_bound = session_read_bound(|_| None, &log.session_id, None);
-        let tree = read_agent_tree(
-            &log.connection,
-            &log.session_id,
-            read_bound,
-            &spend.agent_spend,
-        )
-        .expect("the tree reads");
-        assert_eq!(head(helper_link(&tree, &handle)).spend_usd_micros, usd(500));
+        let tree = read_agent_tree(&log.connection, &log.session_id, read_bound, &spend)
+            .expect("the tree reads");
+        assert_eq!(
+            head(helper_link(&tree, &handle)).spend_usd_micros,
+            Some(usd(500))
+        );
         assert_eq!(subagent_rows(&log), helper_rows);
     }
 

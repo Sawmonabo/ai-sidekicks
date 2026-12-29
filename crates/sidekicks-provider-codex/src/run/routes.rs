@@ -24,6 +24,7 @@ use crate::goals::HeldGoal;
 use crate::hooks::call_checks::CodexHookCallRun;
 use crate::hooks::pause::PauseState;
 use crate::permission_level::CodexApprovalPolicy;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
 use crate::session::helper_roles::search::SearchCheck;
 use crate::session::state::CodexSessionRecord;
@@ -48,6 +49,8 @@ pub(crate) struct CodexRunBinding {
 /// The helper conversation, its authority and any interruption requested by the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHelperRoute {
+    /// The runtime that created this thread. Only V1 supports native input.
+    pub(crate) multi_agent_version: CodexMultiAgentVersion,
     /// The tool table the helper inherited, if this daemon witnessed it.
     pub(crate) mcp_generation: Option<McpBindingLifetime>,
     /// The conversation's approval policy when this helper started.
@@ -72,6 +75,18 @@ pub(crate) struct CodexHelperRoute {
     pub(crate) has_hooks: bool,
     /// Whether the daemon's interrupt is stopping the helper's turn.
     pub(crate) is_interrupted_by_daemon: bool,
+}
+
+impl CodexHelperRoute {
+    /// Whether this specific turn can be checked for direct input on the wire.
+    pub(crate) fn can_steer_directly(&self) -> bool {
+        self.multi_agent_version == CodexMultiAgentVersion::V1
+            && self.turn_id.is_some()
+            && self
+                .admission
+                .as_ref()
+                .is_some_and(McpBindingLifetime::is_current)
+    }
 }
 
 /// A goal replacement hides the initial clear and absorbed updates. The
@@ -704,6 +719,12 @@ impl CodexRunRoutes {
     /// Revalidates a previously captured helper target after an asynchronous operation.
     pub(crate) fn controls_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
         self.lock().controlled_helper(run_id, target).is_some()
+    }
+
+    /// A direct steer cannot take a concurrent interrupt's hold or follow a
+    /// replacement turn. Compare the complete captured route under one lock.
+    pub(crate) fn controls_active_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
+        self.lock().controlled_helper(run_id, target) == Some(target)
     }
 
     /// The first active turn can be listed before its start frame arrives. A

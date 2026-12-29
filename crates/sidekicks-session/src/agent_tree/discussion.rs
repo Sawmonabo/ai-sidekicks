@@ -6,17 +6,20 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::IdleHelperTarget;
 
-use super::read::{AgentTreeReadError, resolve_child};
-use super::{agent_queue_handle, child_queue_agent, latest_child_run};
+use super::lookup::{HelperBindings, HelperCarrier, helper_owner};
+use super::read::{AgentTreeReadError, ResolvedChild, resolve_child};
+use super::store::{AgentTreeNode, read_node};
+use super::{agent_queue_handle, child_queue_agent, helper_owner_available, latest_child_run};
 use crate::agents::projection::AgentRow;
 use crate::queue_store::{AgentMessageRoute, QueueItemReader, bridge};
-use crate::run::agent::{RunAgentReader, read_session_lead};
+use crate::run::agent::{RunAgentReadError, RunAgentReader, read_session_lead};
 use crate::run::read::{RunStateReader, read_run_provider};
 
 /// Where a message can enter this conversation. A native helper stays
@@ -90,6 +93,128 @@ fn root(
     Ok(None)
 }
 
+fn native_target(
+    reader: &Connection,
+    child: &ResolvedChild,
+    agent: &AgentRow,
+    direct: Option<(AgentId, RunId)>,
+) -> rusqlite::Result<Option<IdleHelperTarget>> {
+    let run = child.node.own_run_id;
+    let Some(carrier) = read_run_provider(reader, &run)? else {
+        return Ok(None);
+    };
+    let pin = &agent.binding.provider_account_id;
+    if carrier.provider != child.node.provider_name
+        || carrier.provider != agent.binding.provider_name
+        // A finished turn can predate a payer change. Check the current pin
+        // against the new carrier before handing over the opening.
+        || ((direct.is_none() || !child.state.is_terminal())
+            && pin.as_ref().is_some_and(|pin| *pin != carrier.account))
+    {
+        return Ok(None);
+    }
+    Ok(Some(IdleHelperTarget {
+        session_id: agent.session_id,
+        direct_owner: direct.map(|(owner, _)| owner),
+        subagent_id: child.node.subagent_id.clone(),
+        parent: direct.map_or(child.parent_run_id, |(_, parent)| parent),
+        previous: run,
+        account_pin: pin.clone(),
+    }))
+}
+
+/// A sibling may have messaged this helper and carried its most recent turn.
+/// Device input belongs under the native parent's current run, even at rest.
+pub(crate) fn direct_parent(
+    reader: &Connection,
+    node: &AgentTreeNode,
+    owner: AgentId,
+    bound: i64,
+) -> Result<Option<RunId>, RunAgentReadError> {
+    let session = node.session_id;
+    let provider = &node.provider_name;
+    let lead = read_session_lead(reader, &session, bound)?.map(|lead| lead.agent_id);
+    let independent = if lead == Some(owner) {
+        None
+    } else {
+        latest_child_run(reader, session, owner, bound)?
+    };
+    if !helper_owner_available(owner, lead, independent.as_ref()) {
+        return Ok(None);
+    }
+    if let Some(handle) = &node.parent_child_handle {
+        let Some(parent) = read_node(reader, handle)?.filter(|parent| {
+            parent.session_id == session
+                && parent.provider_name == *provider
+                && parent.child_handle != node.child_handle
+                && Some(&parent.subagent_id) == node.parent_subagent_id.as_ref()
+        }) else {
+            return Ok(None);
+        };
+        let run = parent.own_run_id;
+        return Ok(
+            (helper_owner(reader, session, run, provider, bound)? == Some(owner)).then_some(run),
+        );
+    }
+    if node.parent_subagent_id.is_some() {
+        return Ok(None);
+    }
+    let run = if let Some(agent) = independent {
+        agent.run_id
+    } else if let Some(lead) = QueueItemReader::new(reader).read_current_lead_run(&session)? {
+        lead.run_id
+    } else {
+        return Ok(None);
+    };
+    let Some(row) = RunStateReader::new(reader).read_run_parentage(&run)? else {
+        return Ok(None);
+    };
+    let carrier = HelperCarrier::new(run, row.parent_run_id);
+    Ok((row.session_id == session
+        && RunAgentReader::new(reader).read_agent(&session, &run)? == owner
+        && HelperBindings::new(reader, session, bound).carries(
+            owner,
+            Some(provider),
+            provider,
+            carrier,
+        )?)
+    .then_some(run))
+}
+
+/// Bind a device message to the specified turn, native address and original
+/// agent. A switch to another carrier cannot redirect this input.
+pub fn resolve_direct_helper(
+    reader: &Connection,
+    session: SessionId,
+    bound: i64,
+    recipient: &ChildHandle,
+    run: RunId,
+) -> Result<Option<(IdleHelperTarget, ProviderId)>, AgentTreeReadError> {
+    let Some(child) =
+        resolve_child(reader, &session, recipient)?.filter(|child| child.node.own_run_id == run)
+    else {
+        return Ok(None);
+    };
+    let provider = child.node.provider_name.clone();
+    let Some(owner) = helper_owner(reader, session, run, &provider, bound)? else {
+        return Ok(None);
+    };
+    let (agent, address) = RunAgentReader::new(reader).read_conversation_binding(&session, &run)?;
+    if owner != agent.agent_id
+        || address.as_ref() != Some(recipient)
+        || agent.pending_switch.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(parent) = direct_parent(reader, &child.node, owner, bound)? else {
+        return Ok(None);
+    };
+    Ok(
+        native_target(reader, &child, &agent, Some((owner, parent)))?
+            .map(|target| (target, provider)),
+    )
+}
+
 /// Resolve an exact address with no name lookup. A closed conversation, a
 /// different tree or a native sibling is outside this route.
 pub fn resolve_discussion(
@@ -103,12 +228,12 @@ pub fn resolve_discussion(
     let Some(lead) = read_session_lead(reader, &session, bound)? else {
         return Ok(None);
     };
-    let (run_id, state, mut participant, helper_name) = match child_queue_agent(recipient) {
+    let (run_id, state, native_child) = match child_queue_agent(recipient) {
         Some(id) if lead.agent_id == id => {
             let Some(run) = QueueItemReader::new(reader).read_current_lead_run(&session)? else {
                 return Ok(None);
             };
-            (run.run_id, run.state, Participant::Lead, None)
+            (run.run_id, run.state, None)
         }
         Some(id) => {
             let Some(run) = latest_child_run(reader, session, id, bound)? else {
@@ -120,43 +245,29 @@ pub fn resolve_discussion(
             {
                 return Ok(None);
             }
-            (run.run_id, run.state, Participant::Direct, None)
+            (run.run_id, run.state, None)
         }
         None => {
             let Some(child) = resolve_child(reader, &session, recipient)? else {
                 return Ok(None);
             };
-            (
-                child.node.own_run_id,
-                child.state,
-                Participant::Native(IdleHelperTarget {
-                    session_id: session,
-                    subagent_id: child.node.subagent_id,
-                    parent: child.parent_run_id,
-                    previous: child.node.own_run_id,
-                    account_pin: None,
-                }),
-                child.node.name.or(child.node.role),
-            )
+            (child.node.own_run_id, child.state, Some(child))
         }
     };
     let (agent, helper) = agents.read_conversation_binding(&session, &run_id)?;
-    if let Participant::Native(target) = &mut participant {
-        let Some(carrier) = read_run_provider(reader, &run_id)? else {
+    let (participant, helper_name) = if let Some(child) = native_child {
+        let Some(target) = native_target(reader, &child, &agent, None)? else {
             return Ok(None);
         };
-        target
-            .account_pin
-            .clone_from(&agent.binding.provider_account_id);
-        if carrier.provider != agent.binding.provider_name
-            || target
-                .account_pin
-                .as_ref()
-                .is_some_and(|pin| *pin != carrier.account)
-        {
-            return Ok(None);
-        }
-    }
+        (
+            Participant::Native(target),
+            child.node.name.or(child.node.role),
+        )
+    } else if agent.agent_id == lead.agent_id {
+        (Participant::Lead, None)
+    } else {
+        (Participant::Direct, None)
+    };
     let (sender, native) = agents.read_conversation_binding(&session, &caller)?;
     if agent.agent_id == sender.agent_id
         || helper.unwrap_or_else(|| agent_queue_handle(agent.agent_id)) != *recipient

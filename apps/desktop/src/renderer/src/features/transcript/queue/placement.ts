@@ -48,7 +48,7 @@ export interface WaitingRow {
 
 /** What the queue reading reports that the placement reads. */
 export interface PlacedQueue {
-  readonly child?: Pick<ChildRunLink, "childHandle" | "childRunId"> | undefined;
+  readonly child?: Pick<ChildRunLink, "kind" | "childHandle" | "childRunId"> | undefined;
   /** A failed draft save adds to the provider hand-back already in the log. */
   readonly handBackFailures?: ReadonlyMap<string, string>;
   /** Replies lost while the transcript was away have no visible failure line to match. */
@@ -639,7 +639,9 @@ function handedBackLinesOf(
       // Only a folded turn survives a reopen. A single-message failure needs its live return.
       if (
         (payload && payload.childHandle !== queue.child?.childHandle) ||
-        (queue.child && payload?.runId && payload.runId !== queue.child.childRunId) ||
+        (queue.child?.kind === "run" &&
+          payload?.runId &&
+          payload.runId !== queue.child.childRunId) ||
         (reason?.kind === "messageTooLarge" && !live.has(queueItemId))
       ) {
         lines.delete(queueItemId);

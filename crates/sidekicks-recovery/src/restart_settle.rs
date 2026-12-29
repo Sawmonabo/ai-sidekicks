@@ -29,14 +29,13 @@ use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
-use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::delivery::run_end::{seed_opening_ends, stop_message_ends_with_receipts};
-use sidekicks_queue::provider_session::held_run_continue::HeldContinueMessages;
+use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::interventions::store::{
     InterruptedRequest, read_interrupted_requests, settle_request_after_restart,
 };
-use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
+use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::engine::settle::WaitingReceipts;
@@ -67,9 +66,9 @@ use crate::resumed_runs::receipts::WaitingMessages;
 /// choice, an ended run's choice settle (its row, the newest request of each dialog and whether it
 /// was settled since), the row of a run a resume took that has ended since, whether a running
 /// lead's newest move is a continue, and the messages waiting for a lead the person's stop of the
-/// service ends with the provider it runs on, and a paused lead's open turn. The listing that stop
-/// settles is the start's, counted there.
-pub const RESTART_SETTLE_STATEMENT_CAPACITY: usize = 13;
+/// service ends with the provider it runs on, pending helper dispatches, and a paused lead's open
+/// turn. The listing that stop settles is the start's, counted there.
+pub const RESTART_SETTLE_STATEMENT_CAPACITY: usize = 14;
 
 /// What the restart settle reads and writes through.
 pub struct RestartSettleDeps {
@@ -170,6 +169,9 @@ pub enum RestartSettleError {
     /// A run, its turns, its interventions or its choices could not be settled.
     #[error("a run the restart left could not be settled")]
     Run(#[from] RunEngineError),
+    /// A direct input was left in flight when the daemon stopped.
+    #[error("a helper message could not be settled")]
+    Delivery(#[from] DeliveryError),
     /// Runs the settle at the person's stop of the service could not end; every other run it
     /// reached was settled.
     #[error("runs live at the stop could not be settled")]
@@ -200,6 +202,7 @@ impl RestartSettle {
         Self { deps }
     }
 
+    /// Settles previously dispatched helper inputs, including on runs that already ended.
     /// Moves back to `paused` each lead a
     /// person's continue left running before any turn, whose continue the restart lost, then
     /// re-arms the runs in progress and the paused leads from the log, including paused helpers
@@ -209,9 +212,21 @@ impl RestartSettle {
     pub(crate) async fn rearm_live(
         &self,
         session_id: SessionId,
+        is_under_stop: bool,
         stop: &CancellationToken,
     ) -> Result<RearmedRuns, RestartSettleError> {
         check_stop(Some(stop))?;
+        // A terminal, independent or paused helper can bypass resume entirely.
+        // Check outstanding writes before any binding can be replaced.
+        let helpers = self
+            .read(move |reader| {
+                QueueItemReader::new(reader).pending_helper_dispatches(Some(&session_id))
+            })
+            .await?;
+        for target in helpers {
+            check_stop(Some(stop))?;
+            self.settle_helper_dispatches(target, is_under_stop).await?;
+        }
         let live_runs = self.read_live_runs(session_id).await?;
         let running_leads: Vec<RunId> = live_runs
             .iter()
@@ -279,6 +294,40 @@ impl RestartSettle {
             }
         }
         Ok(rearmed)
+    }
+
+    // Only a reserved physical input needs a receipt. Unsent messages stay
+    // with their current queue owner. A missing echo never authorizes a retry.
+    async fn settle_helper_dispatches(
+        &self,
+        target: SessionRun,
+        is_under_stop: bool,
+    ) -> Result<(), RestartSettleError> {
+        let (session, run) = (target.session_id, target.run_id);
+        let delivery = &self.deps.delivery;
+        let mut writes = delivery
+            .helper_dispatches_after_restart(session, run)
+            .await?;
+        if writes.is_empty() {
+            return Ok(());
+        }
+        if !is_under_stop
+            && !self
+                .read(move |reader| read_is_run_stopping(reader, &run))
+                .await?
+        {
+            let receipts = self
+                .read_receipts(WaitingMessages::direct(target, &writes))
+                .await?;
+            delivery
+                .admit_taken_after_restart(run, &receipts.taken)
+                .await?;
+            writes.retain(|item| !receipts.taken.contains(&item.id));
+        }
+        if !writes.is_empty() {
+            delivery.fail_unread_after_restart(&writes).await?;
+        }
+        Ok(())
     }
 
     /// Ends each run of `session_id` still live
@@ -498,7 +547,10 @@ impl RestartSettle {
             .deps
             .delivery
             .held_continue_messages(live_run.run.session_id);
-        let mut receipts = self.read_receipts(live_run, &waiting, &held).await?;
+        let mut receipts = match WaitingMessages::of(&held, live_run, &waiting) {
+            Some(messages) => self.read_receipts(messages).await?,
+            None => WaitingReceipts::default(),
+        };
         match end {
             LiveRunsEnd::AfterRestart(provider_words) => {
                 let companions = seed_opening_ends(&waiting, run_id, &receipts.taken)?;
@@ -513,8 +565,8 @@ impl RestartSettle {
                     .await
             }
             LiveRunsEnd::AtStop => {
-                // A helper can have its words carried by the lead without any
-                // ordinary provider lookup of its own.
+                // A held lead's continuation owns only its own receipts.
+                // Helper writes have a separate direct hand.
                 held.add_at_stop(run_id, &mut receipts);
                 engine
                     .settle_run_at_stop(live_run, stop_message_ends_with_receipts, &receipts, hold)
@@ -526,17 +578,9 @@ impl RestartSettle {
     // Only a positive record admits an item. No driver means no confirmed delivery.
     async fn read_receipts(
         &self,
-        live_run: &LiveRun,
-        waiting: &[QueueItemRecord],
-        held: &HeldContinueMessages,
+        messages: WaitingMessages,
     ) -> Result<WaitingReceipts, RunEngineError> {
-        if waiting.is_empty() {
-            return Ok(WaitingReceipts::default());
-        }
-        let (session_id, run_id) = (live_run.run.session_id, live_run.run_id);
-        let Some(messages) = WaitingMessages::of(held, live_run, waiting) else {
-            return Ok(WaitingReceipts::default());
-        };
+        let SessionRun { session_id, run_id } = messages.target;
         let driver =
             match read_run_driver::<TakenAskError>(&self.deps.reads, &self.deps.providers, run_id)
                 .await
@@ -554,7 +598,7 @@ impl RestartSettle {
                 Err(TakenAskError::Read(failure)) => return Err(failure.into()),
                 Err(TakenAskError::Pool(failure)) => return Err(failure.into()),
             };
-        Ok(messages.read(driver.as_ref(), None).await)
+        Ok(messages.read(&self.deps.reads, driver.as_ref(), None).await)
     }
 
     /// Settle the startup snapshot once. Only a session still closed for its rebuild

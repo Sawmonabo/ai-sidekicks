@@ -269,13 +269,7 @@ impl CodexFrameDelivery {
             }
             // Only a registered steer answers, once; a start's own echo names its opening.
             let echoed = QueueItemId::new(client_message_id).ok();
-            let steered = if thread_id != record.thread_id
-                && record.answer_steer_by_turn_id.contains_key(turn_id)
-            {
-                None
-            } else {
-                take_echoed_codex_steer(record, turn_id, client_message_id)
-            };
+            let steered = take_echoed_codex_steer(record, &thread_id, turn_id, client_message_id);
             match (echoed, steered) {
                 // The app's note, told by its id even where a restart forgot its steer: it is no
                 // message, so it lands nowhere and no queue hears of it, and Codex taking it
@@ -289,9 +283,17 @@ impl CodexFrameDelivery {
                             .dependencies
                             .peer_messages
                             .take_echo(record, turn_id, id) => {}
+                (_, Some((message_id, CodexSteerContent::Helper(run)))) => {
+                    dispatch.taken_messages.push(CodexTakenMessage {
+                        helper: Some(run),
+                        message_id,
+                        turn_id: turn_id.to_owned(),
+                    });
+                }
                 (_, Some((message_id, CodexSteerContent::Message | CodexSteerContent::Build))) => {
                     self.land_steer(record, turn_id, message_id).await;
                     dispatch.taken_messages.push(CodexTakenMessage {
+                        helper: None,
                         message_id,
                         turn_id: turn_id.to_owned(),
                     });
@@ -305,6 +307,7 @@ impl CodexFrameDelivery {
                             .is_some_and(|opening| opening.opening == Some(message_id)) =>
                 {
                     dispatch.taken_messages.push(CodexTakenMessage {
+                        helper: None,
                         message_id,
                         turn_id: turn_id.to_owned(),
                     });

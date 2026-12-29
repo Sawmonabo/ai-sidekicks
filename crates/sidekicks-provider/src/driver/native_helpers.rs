@@ -20,7 +20,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, QueueItemId, QueuedAgentPick};
+use sidekicks_contracts::run::queue::{QueueItemId, QueuedAgentPick};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
@@ -29,6 +29,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
+use tokio_util::sync::CancellationToken;
 
 use super::agent_tools::AgentToolTarget;
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
@@ -36,6 +37,7 @@ use super::callback_tool::BridgeGrant;
 use super::contract::error::DriverError;
 use super::ports::{MessageReceipt, MessageTakenListener};
 use super::run_control::{SteerRank, WaitingMessage};
+use crate::outbound_text::OutboundTextOrigin;
 use crate::port::agent_tree_lookup::AgentTreeHelper;
 
 /// Starts a helper on another provider or gives it a new task.
@@ -343,9 +345,12 @@ pub type PeerToolCheck = Arc<dyn Fn(&AgentToolTarget) -> bool + Send + Sync>;
 pub struct IdleHelperTarget {
     /// Session owning both conversations.
     pub session_id: SessionId,
+    /// The verified owner for a device steer. Peer messages require a live carrier.
+    pub direct_owner: Option<AgentId>,
     /// The provider's own recipient.
     pub subagent_id: SubagentId,
-    /// The run that carried the last turn.
+    /// The native parent's current run for device input, or the previous
+    /// live carrier for an agent's message.
     pub parent: RunId,
     /// Only this run may be continued.
     pub previous: RunId,
@@ -363,12 +368,14 @@ pub type IdleHelperReceipt =
 
 /// Input for a helper that can take a message without going through its lead.
 pub struct IdleHelperMessage {
-    /// Stable across repeated calls from the sender.
+    /// The persisted queue and client input id to confirm on this exact child.
     pub item_id: QueueItemId,
     /// Message with the queue's attribution to the actual sender.
     pub words: String,
-    /// The calling tool must still hold its authority at dispatch.
+    /// Peer tool authority or the device send must still hold at dispatch.
     pub authority: AppendCancellation,
+    /// Stop waiting for a late echo when the queue must finish outstanding receipts.
+    pub shutdown: CancellationToken,
     /// Claim the opening once the provider has admitted the exact next run.
     pub admit:
         Box<dyn FnOnce(RunId) -> BoxFuture<'static, Result<IdleHelperReceipt, DriverError>> + Send>,
@@ -427,6 +434,12 @@ pub trait NativeHelpers {
         target: HelperRewind,
         apply: bool,
     ) -> BoxFuture<'_, Result<HelperRewindResult, DriverError>>;
+
+    /// Whether local evidence permits restoring the owning process for a direct
+    /// message. The live provider must still verify the exact recipient.
+    fn can_reopen_helper(&self, _helper: &AgentTreeHelper) -> bool {
+        false
+    }
 
     /// Select locally without waking a conversation or asking the provider.
     /// The returned operation must check the target again before starting.
@@ -494,14 +507,8 @@ pub trait NativeHelpers {
     /// Whether the provider still holds this run for a message that will release it.
     fn has_held_helper(&self, run_id: RunId) -> bool;
 
-    /// Whether even a running helper needs its lead to send the message.
-    fn needs_helper_followup(&self, _run_id: RunId) -> bool {
-        false
-    }
-
-    /// Asks the lead to send the person's words to the same helper on its next turn.
-    fn helper_followup(&self, subagent_id: &SubagentId, content: &MessageContent)
-    -> MessageContent;
+    /// Whether this running or held helper accepts this author through its own input route.
+    fn can_steer_helper(&self, run_id: RunId, origin: OutboundTextOrigin) -> bool;
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -518,22 +525,9 @@ impl NativeHelpers for super::contract::MockProviderDriver {
         false
     }
 
-    fn helper_followup(
-        &self,
-        _subagent_id: &SubagentId,
-        content: &MessageContent,
-    ) -> MessageContent {
-        content.clone()
+    fn can_steer_helper(&self, _run_id: RunId, _origin: OutboundTextOrigin) -> bool {
+        false
     }
-}
-
-/// The lead must forward the person's words unchanged, using the provider's own addressing.
-pub fn compose_helper_followup(instruction: &str, content: &MessageContent) -> MessageContent {
-    MessageContent::new(format!(
-        "{instruction} Send this message verbatim:\n\n{}",
-        content.as_str()
-    ))
-    .expect("an instruction and a checked message are nonempty text")
 }
 
 /// A side question cannot wake a helper the person stopped, even where the lead could.
