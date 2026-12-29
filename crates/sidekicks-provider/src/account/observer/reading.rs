@@ -12,7 +12,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 
-use super::schedule::OBSERVATION_INTERVAL;
+use super::schedule::{FirstRead, OBSERVATION_INTERVAL};
 use super::window_start::TurnPurpose;
 use super::{
     AccountReadAnswer, AccountReading, ObserverShared, ProviderAccountObserverError, READ_BOUND,
@@ -114,6 +114,17 @@ impl ObserverShared {
         asker: ReadAsker,
     ) {
         tokio::spawn(async move {
+            // Publication schedules the job while sign-in still owns this account. Its
+            // in-flight guard is the last hold released, after the home and renewal barrier.
+            // A competing operation can retain the account, so bound this wait too.
+            if matches!(asker, ReadAsker::SignIn(_)) {
+                let released = self.accounts_in_flight.take_when_free(|| {
+                    (!self.accounts_in_flight.is_in_flight(&provider_account_id)).then_some(())
+                });
+                if tokio::time::timeout(READ_BOUND, released).await.is_err() {
+                    return;
+                }
+            }
             if let Err(error) = self.read(provider_account_id, asker, Some(interval)).await {
                 log_read_failure(&error);
             }
@@ -135,6 +146,8 @@ impl ObserverShared {
             .filter(|memory| memory.generation == Some(account.credential_generation))
             .and_then(|memory| memory.last.clone());
         if interval.is_some_and(|interval| interval.strong_count() == 0)
+            || matches!(asker, ReadAsker::SignIn(login)
+                if FirstRead::for_registration(account) != FirstRead::SignIn(login))
             || (asker.writer() == HealthObserver::Background
                 && !self.settings.borrow().keep_accounts_fresh)
             || (!matches!(
@@ -153,7 +166,7 @@ impl ObserverShared {
         // an in-flight read and a restarted timer waits out only its remainder.
         let floor = match asker {
             ReadAsker::FirstCadence if self.token_limits_legs_of(account).is_some() => None,
-            ReadAsker::FirstCadence => Some(OBSERVATION_INTERVAL),
+            ReadAsker::FirstCadence | ReadAsker::SignIn(_) => Some(OBSERVATION_INTERVAL),
             ReadAsker::CheckNow | ReadAsker::Switch => Some(CHECK_NOW_FLOOR),
             ReadAsker::Cadence | ReadAsker::TurnEnd | ReadAsker::Dictation => None,
         };

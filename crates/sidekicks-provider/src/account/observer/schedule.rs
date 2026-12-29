@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId, ProviderAuthMode,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{
     JobCadence, JobCondition, ScheduleError, ScheduledJobHandle, ScheduledJobOutcome, Scheduler,
@@ -15,6 +17,7 @@ use sidekicks_std::scheduler::{
 
 use super::{ObserverShared, ProviderAccountObserver, ReadAsker};
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::registry::RegisteredAccount;
 
 /// How often an account is read.
 pub const OBSERVATION_INTERVAL: Duration = Duration::from_mins(5);
@@ -28,6 +31,13 @@ const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 /// What a due job calls with its account; it starts the read and returns at once, so a read never
 /// holds the scheduler's task.
 pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId, Weak<()>, ReadAsker) + Send + Sync>;
+
+/// A completed interactive login needs its first free read as soon as the broker lets go.
+#[derive(PartialEq, Eq)]
+pub(super) enum FirstRead {
+    SignIn(CredentialGeneration),
+    After(Duration),
+}
 
 /// The observed accounts' jobs, one per account.
 pub(super) struct ObservationSchedule {
@@ -44,6 +54,25 @@ struct ObservationJob {
     // a rapid opt-out and opt-in. Only this slot keeps its claim alive.
     _claim: Arc<()>,
     recovering: bool,
+}
+
+impl FirstRead {
+    /// Empty registrations and pasted credentials keep their normal interval. In particular,
+    /// registering a token cannot bring forward a check that costs a model turn.
+    pub(super) fn for_registration(account: &RegisteredAccount) -> Self {
+        if account.observed_auth_mode == Some(ProviderAuthMode::OauthSubscription)
+            && account.signed_in_at.is_some()
+            && account.limits_read_at.is_none()
+            && account
+                .health
+                .as_ref()
+                .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated)
+        {
+            Self::SignIn(account.credential_generation)
+        } else {
+            Self::After(OBSERVATION_INTERVAL)
+        }
+    }
 }
 
 impl ObservationSchedule {
@@ -63,18 +92,17 @@ impl ObservationSchedule {
         (0..slots).map(move |slot| OBSERVATION_INTERVAL * slot / slots)
     }
 
-    /// Schedules `account_id`'s job `first_delay` from now, in place of any it had. Refused once
-    /// the scheduler has stopped.
+    /// Replace the account's job. Refused once the scheduler has stopped.
     pub(super) fn watch(
         &self,
         account_id: ProviderAccountId,
-        first_delay: Duration,
+        first: FirstRead,
     ) -> Result<(), ScheduleError> {
         let mut jobs = lock(&self.jobs);
         let jobs = jobs.as_mut().ok_or(ScheduleError::Stopped {
             job: OBSERVATION_JOB,
         })?;
-        let job = self.schedule(&account_id, first_delay)?;
+        let job = self.schedule(&account_id, first)?;
         if let Some(replaced) = jobs.insert(account_id, job) {
             replaced.handle.cancel();
         }
@@ -118,13 +146,16 @@ impl ObservationSchedule {
     fn schedule(
         &self,
         account_id: &ProviderAccountId,
-        first_delay: Duration,
+        first: FirstRead,
     ) -> Result<ObservationJob, ScheduleError> {
         let on_due = Arc::clone(&self.on_due);
         let due_account = account_id.clone();
         let claim = Arc::new(());
         let interval = Arc::downgrade(&claim);
-        let mut asker = ReadAsker::FirstCadence;
+        let (first_delay, mut asker) = match first {
+            FirstRead::SignIn(generation) => (Duration::ZERO, ReadAsker::SignIn(generation)),
+            FirstRead::After(delay) => (delay, ReadAsker::FirstCadence),
+        };
         let handle = self.scheduler.schedule_repeating(
             OBSERVATION_JOB,
             JobCondition::Always,
@@ -158,7 +189,7 @@ impl ObservationSchedule {
             && remaining.is_none_or(|(claim, _)| claim.strong_count() != 0)
         {
             let delay = remaining.map_or(OBSERVATION_INTERVAL, |(_, delay)| delay);
-            let next = self.schedule(account_id, delay)?;
+            let next = self.schedule(account_id, FirstRead::After(delay))?;
             std::mem::replace(job, next).handle.cancel();
         }
         Ok(())

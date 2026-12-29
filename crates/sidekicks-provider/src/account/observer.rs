@@ -48,7 +48,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeActEnded, AccountHomeFlights, AccountHomeLock};
 use crate::account::observer::confirmations::AccountMemory;
-use crate::account::observer::schedule::ObservationSchedule;
+use crate::account::observer::schedule::{FirstRead, ObservationSchedule};
 use crate::account::observer::window_start::schedule::WindowSchedule;
 use crate::account::registry::{
     HealthObservation, HealthObserver, ProviderAccountRegistry, RegisteredAccount,
@@ -208,6 +208,7 @@ pub enum ProviderAccountObserverError {
 // Who asked for a read: it decides the opt-out, the minute's floor and the stored writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadAsker {
+    SignIn(CredentialGeneration),
     FirstCadence,
     Cadence,
     TurnEnd,
@@ -460,20 +461,22 @@ impl ProviderAccountObserver {
         for accounts in by_provider.into_values() {
             let delays = ObservationSchedule::spread_first_delays(accounts.len());
             for (account_id, first_delay) in accounts.into_iter().zip(delays) {
-                self.shared.schedule.watch(account_id, first_delay)?;
+                self.shared
+                    .schedule
+                    .watch(account_id, FirstRead::After(first_delay))?;
             }
         }
         Ok(())
     }
 
-    /// Schedules `account`, newly signed in, its first read a whole interval away, since its
-    /// sign-in just read it, and looks at its windows now; an account of a provider with no limits
-    /// read is not scheduled. Refused once the scheduler has stopped.
+    /// Schedule the account's first limits read and check its reset timers. Interactive
+    /// sign-in reports identity alone. Refused once the scheduler has stopped.
     pub fn watch(&self, account: &RegisteredAccount) -> Result<(), ProviderAccountObserverError> {
         let watched = if lock(&self.shared.scheduled).fresh && self.supports_checks(account) {
-            self.shared
-                .schedule
-                .watch(account.account_id.clone(), schedule::OBSERVATION_INTERVAL)
+            self.shared.schedule.watch(
+                account.account_id.clone(),
+                FirstRead::for_registration(account),
+            )
         } else {
             self.shared.schedule.forget(&account.account_id);
             Ok(())
@@ -634,9 +637,11 @@ impl ReadAsker {
     fn writer(self) -> HealthObserver {
         match self {
             Self::CheckNow | Self::Switch => HealthObserver::Probe,
-            Self::FirstCadence | Self::Cadence | Self::TurnEnd | Self::Dictation => {
-                HealthObserver::Background
-            }
+            Self::SignIn(_)
+            | Self::FirstCadence
+            | Self::Cadence
+            | Self::TurnEnd
+            | Self::Dictation => HealthObserver::Background,
         }
     }
 }
