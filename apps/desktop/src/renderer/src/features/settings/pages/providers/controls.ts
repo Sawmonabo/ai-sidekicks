@@ -17,7 +17,7 @@ export const ACCOUNT_MAINTENANCE: Readonly<
   fresh: {
     id: "keep-accounts-fresh",
     label: "Keep accounts fresh",
-    hint: "Checks limits every 5 minutes, even when idle · Sign-ins may renew · Some token checks send a billable message",
+    hint: "Checks limits every 5 minutes and may renew sign-ins · Some token checks send a billable message",
   },
   start: {
     id: "start-usage-windows",
@@ -27,7 +27,7 @@ export const ACCOUNT_MAINTENANCE: Readonly<
   wake: {
     id: "wake-for-window-start",
     label: "Wake this computer for it",
-    hint: "Starts the next window at reset even during sleep",
+    hint: "Starts the next window at reset, even during sleep",
   },
 };
 

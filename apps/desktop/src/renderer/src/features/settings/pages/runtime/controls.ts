@@ -70,7 +70,7 @@ export const RUNTIME_CONTROLS: Readonly<
     SettingsControl
   >
 > = {
-  state: { id: "state", label: "State" },
+  state: { id: "state", label: "Connection state" },
   stop: { id: "stop", label: "Stop", heading: OPERATIONS_HEADING, hint: RUNNING_WORK_STOPS },
   restart: {
     id: "restart",

@@ -127,7 +127,9 @@ function renderSupervisorFacts(
         ) : connection.kind === "unreported" ? (
           <LoadingNotice clock={clock} placement="inline" title={UNREPORTED_DAEMON_NOTICE.title} />
         ) : (
-          <span>{describeDaemonConnection(connection)}</span>
+          <span>
+            {connection.kind === "connected" ? "Connected" : describeDaemonConnection(connection)}
+          </span>
         )}
       </SettingsFact>
       {failure?.folder === undefined ? null : (

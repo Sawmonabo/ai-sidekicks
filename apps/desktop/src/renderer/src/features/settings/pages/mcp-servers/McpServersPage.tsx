@@ -459,6 +459,11 @@ export function McpServersPage(props: {
       !state.value.failedAccounts.some((failure) => failure.provider === section.provider) &&
       !state.value.failedConfigFiles.some((failure) => failure.provider === section.provider),
   );
+  const emptyProviderLines = providersWithNone.map((section) => (
+    <p key={section.provider} className="meridian-settings-page__aside">
+      {noServersLineFor(section)}
+    </p>
+  ));
   const firstServer = servers[0];
   if (selectedKey === undefined && firstServer !== undefined) {
     // Set during render, so the first draw already shows the first server's pane.
@@ -604,14 +609,7 @@ export function McpServersPage(props: {
               {failedRows}
             </ul>
           )}
-          {providersWithNone.map((section) => (
-            <Nothing
-              key={section.provider}
-              kind="empty"
-              placement="block"
-              title={noServersLineFor(section)}
-            />
-          ))}
+          {emptyProviderLines}
         </div>
       ) : (
         <div className="meridian-mcp">
@@ -659,11 +657,7 @@ export function McpServersPage(props: {
               })}
               {failedRows}
             </ul>
-            {providersWithNone.map((section) => (
-              <p key={section.provider} className="meridian-settings-page__aside">
-                {noServersLineFor(section)}
-              </p>
-            ))}
+            {emptyProviderLines}
           </div>
           {/* Keyed by the server, so nothing one server's pane holds is carried to the next. */}
           <ServerDetail

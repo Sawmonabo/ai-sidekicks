@@ -27,12 +27,16 @@ export function useAppearanceChoices(client: AppearanceClient): AppearanceChoice
   const preview = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     const unsubscribe = client.subscribe((painted) => {
-      setReading((previous) => ({
-        painted,
-        isStanding:
-          previous.painted === undefined ||
-          (previous.isStanding && previous.painted.schemeSaveFailure === painted.schemeSaveFailure),
-      }));
+      setReading((previous) => {
+        if (previous.painted === painted) return previous;
+        return {
+          painted,
+          isStanding:
+            previous.painted === undefined ||
+            (previous.isStanding &&
+              previous.painted.schemeSaveFailure === painted.schemeSaveFailure),
+        };
+      });
     });
     return () => {
       unsubscribe();

@@ -27,7 +27,7 @@ export const PROJECT_CONTROLS: Readonly<
   clone: {
     id: "clone-folder",
     label: "Clone new repositories into",
-    hint: "Clone repository… in the session picker puts each repository in a folder of its own here.",
+    hint: "Each clone from the session picker gets its own folder here",
   },
   environment: {
     id: "environment",
@@ -39,9 +39,7 @@ export const PROJECT_CONTROLS: Readonly<
     id: "branch-names",
     heading: "Every project",
     label: "Branch names",
-    hint:
-      "{title} is the name typed on the new-worktree form and appears once. " +
-      "{session} is the session's short id and is optional.",
+    hint: "Use {title} once for the worktree name · {session} adds the optional short session ID",
   },
   projects: { id: "projects", label: "Projects on this computer" },
 };

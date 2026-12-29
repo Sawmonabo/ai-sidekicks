@@ -182,8 +182,7 @@ function Switches({
       {toggle("notifyOutsideApp")}
       <div className="meridian-notification-kinds">{NOTIFICATION_KINDS.map(toggle)}</div>
       <p className="meridian-settings-page__aside">
-        A session muted from its menu stays quiet about finishing and failing, and still tells you
-        when it is waiting on you.
+        Muting skips Finished and Failed alerts but keeps Waiting on you
       </p>
     </>
   );

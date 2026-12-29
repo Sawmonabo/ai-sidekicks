@@ -124,6 +124,7 @@ export function PatternField(props: {
             ? props.describedBy
             : [props.describedBy, conflictId].filter(Boolean).join(" ")
         }
+        size={MACHINE_SETTINGS_DEFAULTS.branchNamePattern.length + 1}
         placeholder={props.inherited}
         disabled={props.pending}
         value={draft ?? pattern}

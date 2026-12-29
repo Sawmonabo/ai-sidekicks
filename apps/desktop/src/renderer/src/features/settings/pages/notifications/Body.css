@@ -13,6 +13,10 @@
   font-size: var(--meridian-text-sm);
 }
 
+form.meridian-delivery-fields {
+  align-items: flex-end;
+}
+
 .meridian-delivery-field {
   display: flex;
   flex: 1 1 auto;

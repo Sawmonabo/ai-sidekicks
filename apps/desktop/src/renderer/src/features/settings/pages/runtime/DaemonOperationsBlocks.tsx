@@ -134,7 +134,7 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
     <>
       {mainProcessState.cannotStart === undefined ? (
         <section className="meridian-settings-page__block">
-          <h3 className="meridian-settings-page__section-head">Reported status</h3>
+          <h3 className="meridian-settings-page__section-head">Background service</h3>
           {statusRegion}
           {reading.kind === "loaded" ? (
             <DamagedSessions status={reading.value} context={props.context} onDelete={checkAgain} />
@@ -150,11 +150,9 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
           >
             {operationsHeading.heading}
           </h3>
-          {confirming === undefined && (
-            <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
-          )}
           {confirming === undefined ? (
             <div className="meridian-settings-page__actions">
+              <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
               <button
                 type="button"
                 className="meridian-settings-page__action meridian-action-button"
@@ -233,10 +231,11 @@ function renderStatusRegion(
     case "loaded":
       return (
         <>
+          <div className="meridian-settings-page__actions">
+            <ReportedState status={reading.value} clock={clock} locale={clockLocale} />
+            <TryAgainButton word="Check again" onPress={checkAgain} />
+          </div>
           <dl className="meridian-settings-page__facts">
-            <SettingsFact term="Reported state">
-              <ReportedState status={reading.value} clock={clock} locale={clockLocale} />
-            </SettingsFact>
             <SettingsFact term="Processor">
               {renderUsageReading(
                 reading.value.processor === null
@@ -260,12 +259,19 @@ function renderStatusRegion(
                 clockLocale,
               )}
             </SettingsFact>
-            {renderServiceNotices(reading.value, showsSecretsNotice)}
+            {renderServiceNotices(reading.value)}
           </dl>
-          <p className="meridian-settings-page__aside">
-            Everything above is read from the service and is not edited here.
-          </p>
-          <TryAgainButton word="Check again" onPress={checkAgain} />
+          {reading.value.secretsFile && (
+            <div>
+              {!showsSecretsNotice && renderSecretsNotice(reading.value.secretsFile)}
+              <dl className="meridian-settings-page__facts">
+                <SettingsFact term="File">
+                  <WireFigure value={reading.value.secretsFile.path} />
+                </SettingsFact>
+              </dl>
+            </div>
+          )}
+          <p className="meridian-settings-page__aside">Service details are read-only</p>
         </>
       );
     case "failed":
@@ -294,14 +300,14 @@ function ReportedState({
     relativeTimeChangesAt(status.startedAt, instant),
   );
   return (
-    <>
+    <span>
       {codeWords(status.processState)} · started{" "}
       <WireFigure
         value={formatRelativeTime(status.startedAt, now, locale)}
         hoverLabel={formatZonedDateTime(status.startedAt, locale)}
       />{" "}
       · version <WireFigure value={status.version} />
-    </>
+    </span>
   );
 }
 
@@ -316,11 +322,8 @@ function describeFailedStop(failure: ServiceCannotStop): string {
   }
 }
 
-function renderServiceNotices(
-  status: DaemonStatusReadResponse,
-  showsSecretsNotice: boolean,
-): ReactNode {
-  const { machineKey, secretsFile } = status;
+function renderServiceNotices(status: DaemonStatusReadResponse): ReactNode {
+  const { machineKey } = status;
   const keys = machineKey === undefined ? undefined : DAEMON_MACHINE_KEY_STATES[machineKey.state];
   const action =
     machineKey?.state === "notMinted" && machineKey.cause !== undefined
@@ -352,33 +355,25 @@ function renderServiceNotices(
           {action == null ? null : <div>{action}</div>}
         </SettingsFact>
       )}
-      {secretsFile === undefined ? null : (
-        <>
-          {showsSecretsNotice ? null : renderSecretsNotice(secretsFile)}
-          <SettingsFact term="File">
-            <WireFigure value={secretsFile.path} />
-          </SettingsFact>
-        </>
-      )}
     </>
   );
 }
 
 function renderSecretsNotice(file: DaemonSecretsFile): ReactNode {
-  if (file.protection === "plain") {
-    return <SettingsFact term={DAEMON_SECRETS_PLAIN}>{DAEMON_SECRETS_ACCESS}</SettingsFact>;
-  }
-  if (file.cannotOpen !== undefined) {
-    return (
-      <SettingsFact term={DAEMON_SECRETS_UNOPENED}>
-        {DAEMON_SECRETS_ACTIONS[file.cannotOpen]}
-      </SettingsFact>
-    );
-  }
+  const [title, detail] =
+    file.protection === "plain"
+      ? [DAEMON_SECRETS_PLAIN, DAEMON_SECRETS_ACCESS]
+      : file.cannotOpen !== undefined
+        ? [DAEMON_SECRETS_UNOPENED, DAEMON_SECRETS_ACTIONS[file.cannotOpen]]
+        : [
+            DAEMON_SECRETS_SEALED,
+            file.protection === "sealedWithChip" ? DAEMON_SECRETS_CHIP : DAEMON_SECRETS_SYSTEM_KEY,
+          ];
   return (
-    <SettingsFact term={DAEMON_SECRETS_SEALED}>
-      {file.protection === "sealedWithChip" ? DAEMON_SECRETS_CHIP : DAEMON_SECRETS_SYSTEM_KEY}
-    </SettingsFact>
+    <>
+      <strong>{title}</strong>
+      <p className="meridian-settings-page__aside">{detail}</p>
+    </>
   );
 }
 
