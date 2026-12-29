@@ -26,7 +26,7 @@
 /* Keep the controls in flow so a hover never moves the line being read. */
 @media (hover: hover) and (pointer: fine) {
   :root:not([data-screen-reader-mode]) .meridian-transcript-row-layout:not(:hover, :focus-within) {
-    .meridian-transcript-row-layout__footer[data-visibility="on-hover"] {
+    .meridian-transcript-row-layout__footer {
       opacity: 0;
       pointer-events: none;
     }

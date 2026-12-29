@@ -124,7 +124,7 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
           }
         >
           <div
-            className="meridian-transcript-viewport__scroll-container meridian-focus-inset"
+            className="meridian-transcript-viewport__scroll-container"
             ref={binding.attachScrollContainer}
             // Focusable so the log is reachable and scrollable from the keyboard, and so a region
             // with a name, which is what a screen reader announces when the focus lands on it.

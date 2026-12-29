@@ -10,8 +10,3 @@
   color: var(--meridian-glyph-color, currentcolor);
   vertical-align: -0.125em;
 }
-
-/* The effect applies to the drawing elements themselves and does not inherit from the SVG. */
-.meridian-glyph * {
-  vector-effect: non-scaling-stroke;
-}

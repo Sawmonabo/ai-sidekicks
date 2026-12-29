@@ -40,6 +40,28 @@
   min-height: 0;
 }
 
+/* The keyboard mark stays in the gutter beside the scrolling track. A control inside the
+   transcript draws its own focus mark. */
+.meridian-transcript-viewport__scroll-container:focus-visible {
+  outline: none;
+}
+
+.meridian-transcript-viewport:has(
+    > .meridian-transcript-viewport__scroll-container:focus-visible
+  )::after {
+  content: "";
+  position: absolute;
+  grid-row: 1 / 2;
+  inset-inline-start: var(--meridian-space-1);
+  inset-block: var(--meridian-space-2);
+  border-inline-start: var(--meridian-leading-edge) solid var(--meridian-focus);
+  pointer-events: none;
+
+  @media (forced-colors: active) {
+    border-color: Highlight;
+  }
+}
+
 /* Carries the height of the rows the window holds, which the virtualizer writes directly, so it
    is absent from this rule. */
 .meridian-transcript-viewport__sizer {

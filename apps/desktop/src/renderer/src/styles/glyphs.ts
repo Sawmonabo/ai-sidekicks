@@ -11,7 +11,7 @@
 //
 //   1. **One geometry.** Both collections keep their own view boxes. The icon compiler removes
 //      the supplied presentation and sets a shared stroke, round caps and joins, and no fill.
-//      The glyph sheet keeps those strokes at the same weight in screen pixels.
+//      The stroke takes the same share of the face on both grids.
 //   2. **One vocabulary of parts.** Circles are two half-arcs, dots a zero-length segment under a
 //      round cap, and containers square-cornered rectangles softened by the join rather than an
 //      `rx`, so the corner radius scales with the stroke. This decides a name's face: a Tabler
@@ -25,8 +25,8 @@
 // section's entity kind, a state mark, one of the five kinds of nothing, a tool row's verb, a
 // composer toolbar control, or a control verb the app offers.
 
-/** The line weight in CSS pixels, including on the rail. */
-export const GLYPH_STROKE_WIDTH = 2.25;
+/** Stroke as a fraction of the glyph edge, based on the 24-unit icon grid. */
+export const GLYPH_STROKE_WIDTH = 2.25 / 24;
 
 /** Edge length of an ordinary glyph, in CSS pixels at every text size. */
 export const GLYPH_DEFAULT_SIZE = 14;

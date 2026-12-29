@@ -1,5 +1,5 @@
 // One glyph from the closed set in `styles/glyphs.ts`. The compiler normalizes the stroke,
-// caps and joins. The sheet sizes the face and keeps the weight independent of the view box.
+// caps and joins. The sheet sizes the whole face, including its stroke.
 //
 // A glyph with no `title` is decoration and hidden from assistive technology; one with a `title`
 // is an image carrying that name, so an icon-only control cannot ship unlabeled.

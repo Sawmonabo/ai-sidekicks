@@ -110,11 +110,9 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
   // own message, and a reply drawn as text, copy as plain text and nothing else.
   const copyFlavor: CopyFlavor =
     isReply && copyText !== undefined ? replyCopyFlavorOf(copyText, assistantMediaType) : "text";
-  // A reply's time and Copy sit in its foot, on its last row, and Copy takes every row of the
-  // reply, as markdown when any row is drawn as prose. The foot is drawn once the reply has drawn
-  // text, so a time never stands over an empty answer, and both stay for the rest of the turn:
-  // prose counts once its body has drawn its first tree. The time stands at rest and only the
-  // Copy waits for a hover or focus.
+  // The last row reserves space for the reply's time and Copy once text is visible. For
+  // markdown that means its first tree has drawn. Copy takes the whole reply, as markdown
+  // when any row is drawn as prose.
   const [hasDrawnMarkdown, setHasDrawnMarkdown] = useState(false);
   const reportMarkdownDrawn = useCallback(() => {
     setHasDrawnMarkdown(true);
@@ -148,12 +146,9 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
   const hasCopy = isReply
     ? replyText.hasText
     : (copyText?.length ?? 0) > 0 || (needsReasoningRead && fullBodyReads !== undefined);
-  const copyButton = <CopyButton look="action" label="Copy" clipboardCopy={clipboardCopy} />;
-  const copyControl = !hasCopy ? undefined : isReply ? (
-    <span className="meridian-transcript-row-layout__revealed">{copyButton}</span>
-  ) : (
-    copyButton
-  );
+  const copyControl = hasCopy ? (
+    <CopyButton look="action" label="Copy" clipboardCopy={clipboardCopy} />
+  ) : undefined;
   const waiting = isUser ? props.waiting : undefined;
   const userControl = waiting === undefined ? props.editControl : waiting.controls;
   const footer =
@@ -203,7 +198,6 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
       authorLabel={isUser ? "You" : rowKind.label}
       footer={footer}
       timePlacement={isUser ? "footer-end" : isReply && replyText.hasText ? "footer" : "none"}
-      footerVisibility={isReply ? "always" : "on-hover"}
       afterFooter={props.notice}
     >
       <div

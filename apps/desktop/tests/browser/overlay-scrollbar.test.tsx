@@ -251,8 +251,7 @@ describe("the overlay scrollbar", () => {
       {},
     );
     expect(scrollersDrawnWrong(appWindow.document)).toStrictEqual([
-      "div.meridian-transcript-viewport__scroll-container.meridian-focus-inset (platform bar false, " +
-        "overlay true, drawn true)",
+      "div.meridian-transcript-viewport__scroll-container (platform bar false, overlay true, drawn true)",
       "div.plain-scroller (platform bar true, overlay false, drawn false)",
     ]);
     forced.destroy();

@@ -9,7 +9,6 @@ export interface TranscriptRowLayoutProps {
   readonly afterFooter?: React.ReactNode;
   readonly occurredAtIso?: string;
   readonly timePlacement?: "footer" | "footer-end" | "none";
-  readonly footerVisibility?: "on-hover" | "always";
 }
 
 /** A single reading column with optional actions beneath the text. */
@@ -27,7 +26,6 @@ export function TranscriptRowLayout(props: TranscriptRowLayoutProps): React.JSX.
         <div
           className="meridian-transcript-row-layout__footer"
           data-align={alignEnd ? "end" : "start"}
-          data-visibility={props.footerVisibility ?? "on-hover"}
         >
           {alignEnd ? null : time}
           {props.footer}

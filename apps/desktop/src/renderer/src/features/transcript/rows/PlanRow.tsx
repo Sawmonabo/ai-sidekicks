@@ -37,12 +37,7 @@ export function PlanRow({
     <TranscriptRowLayout
       occurredAtIso={timestamp}
       timePlacement="footer"
-      footerVisibility="always"
-      footer={
-        <span className="meridian-transcript-row-layout__revealed">
-          <CopyButton look="action" label="Copy" clipboardCopy={copy} />
-        </span>
-      }
+      footer={<CopyButton look="action" label="Copy" clipboardCopy={copy} />}
     >
       <div {...{ [COPY_FLAVOR_ATTRIBUTE]: "markdown" }}>
         <PlanDocument text={text} {...plan} />

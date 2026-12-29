@@ -8,8 +8,7 @@
 // copies of the stroke contract would drift silently, since a face is legible at any weight.
 //
 // Tabler sets presentation on the drawing elements. Those attributes would win over the
-// app's root stroke settings, so strip them before applying the shared contract. The glyph
-// sheet makes the stroke non-scaling on the drawing elements of both collections.
+// app's root stroke settings, so strip them before applying the shared contract.
 //
 // Both collections are custom collections on purpose: `unplugin-icons` applies `transform` only to
 // a custom collection (measured: `@iconify/utils`' `getCustomIcon` is its only caller), so loading
@@ -75,7 +74,7 @@ function withoutDrawnPresentation(svg: string): string {
   return `${rootTag}${body.replace(DRAWN_PRESENTATION_ATTRIBUTE, "")}`;
 }
 
-/** One weight in CSS pixels for the two supported collections, regardless of view box. */
+/** A percentage scales with the edge of either collection's square view box. */
 function strokeContractFor(collection: string, iconName: string): Record<string, string> {
   if (collection !== SIGNATURE_ICON_COLLECTION && collection !== "tabler") {
     throw new Error(`The app draws no icons from "${collection}" (asked for "${iconName}").`);
@@ -83,7 +82,7 @@ function strokeContractFor(collection: string, iconName: string): Record<string,
   return {
     fill: "none",
     stroke: "currentColor",
-    "stroke-width": String(GLYPH_STROKE_WIDTH),
+    "stroke-width": `${String(GLYPH_STROKE_WIDTH * 100)}%`,
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
   };
