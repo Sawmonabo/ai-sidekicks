@@ -28,6 +28,8 @@ export interface ViewportSnapshot {
   /** One distinct key per row, and the repeats projecting them cost. */
   readonly keyProjection: RowKeyProjection;
   readonly reading: ReadingState;
+  /** The tail is below the reader or beyond the rows this window holds. */
+  readonly hasLaterRows: boolean;
   readonly lastPrune: PruneOutcome | undefined;
   /** The height of the history line above the first row, which the list starts below, in px. */
   readonly headHeightPx: number;

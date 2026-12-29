@@ -60,6 +60,8 @@ export interface TranscriptViewportProps {
    * first row where the caller has a read to give it. Absent, nothing renders at the head.
    */
   readonly earlierHistoryControl?: React.ReactNode;
+  /** A later history page or a run's newer calls can be reached even when the rows fit. */
+  readonly hasLaterContent?: () => boolean;
   /**
    * A line drawn after the last row, in the flow, where the rows waiting to be taken stand, such as
    * a refused read of them. Absent, nothing follows the rows.
@@ -170,7 +172,11 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
             ) : null}
           </div>
           {props.missingTarget === undefined ? (
-            <JumpToLatest snapshot={snapshot} onJumpToTail={binding.jumpToTail} />
+            <JumpToLatest
+              snapshot={snapshot}
+              hasLaterContent={props.hasLaterContent}
+              onJumpToTail={binding.jumpToTail}
+            />
           ) : (
             <div className="meridian-transcript-viewport__tail">
               <MissingTargetLine {...props.missingTarget} />

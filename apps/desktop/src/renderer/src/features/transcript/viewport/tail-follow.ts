@@ -7,6 +7,7 @@
 // library's running scroll.
 
 import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
+import { SCROLL_GEOMETRY_EPSILON_PX } from "#renderer/lib/scroll/geometry/sample.js";
 import { type ScrollCaller } from "#renderer/lib/scroll/callers.js";
 import { type ReadingAnchor, type ReadingMode } from "./reading-anchor.js";
 import { type RowMeasurementTable } from "./row-measurement-table.js";
@@ -19,6 +20,7 @@ export interface ViewportTailFollowOptions {
   readonly measurements: RowMeasurementTable;
   readonly virtualizerOptions: VirtualizerOptions;
   readonly virtualizer: () => TranscriptRowVirtualizer | undefined;
+  readonly publish: () => void;
 }
 
 /** Lands a follower on the tail again whenever something other than the reader moved it off. */
@@ -28,6 +30,8 @@ export class ViewportTailFollow {
   readonly #measurements: RowMeasurementTable;
   readonly #virtualizerOptions: VirtualizerOptions;
   readonly #virtualizer: () => TranscriptRowVirtualizer | undefined;
+  readonly #publish: () => void;
+  #canScrollToTail = false;
   /** Whether the reading state last heard from the anchor was following; it starts there. */
   #isFollowingTail = true;
   /** Whether a publication of the estimates is queued behind the current batch of measurements. */
@@ -41,6 +45,26 @@ export class ViewportTailFollow {
     this.#measurements = options.measurements;
     this.#virtualizerOptions = options.virtualizerOptions;
     this.#virtualizer = options.virtualizer;
+    this.#publish = options.publish;
+  }
+
+  /** Whether a jump can move the reader even if the whole conversation is loaded. */
+  public get canScrollToTail(): boolean {
+    return this.#canScrollToTail;
+  }
+
+  /** A row can resize without a scroll or another render. Publish only a change of reach. */
+  public reviewTailReach(): void {
+    const geometry = this.#scroll.geometry;
+    const tail = this.#isFollowingTail ? undefined : this.#scroll.maximumScrollTop();
+    const canScroll =
+      geometry !== undefined &&
+      geometry.viewportHeight > 0 &&
+      tail !== undefined &&
+      tail - geometry.scrollTop > SCROLL_GEOMETRY_EPSILON_PX;
+    if (canScroll === this.#canScrollToTail) return;
+    this.#canScrollToTail = canScroll;
+    this.#publish();
   }
 
   /**

@@ -111,6 +111,8 @@ export class ViewportController {
   readonly landing: ViewportLanding;
   /** The history line above the first row, which the list starts below. */
   readonly historyLine: ViewportHistoryLine;
+  /** The measured tail's reach and a follower's position. */
+  readonly tailFollow: ViewportTailFollow;
   /** Keyboard focus on the log, owed while the viewport is hidden. */
   readonly logFocus: ViewportLogFocus;
 
@@ -128,8 +130,6 @@ export class ViewportController {
   /** How far beyond the box the rows are drawn, narrowed by each land. */
   readonly #drawnBand: ViewportDrawnBand;
   readonly #rowReach: ViewportRowReach;
-  /** A follower landed on the tail again when something other than the reader moved it off. */
-  readonly #tailFollow: ViewportTailFollow;
   /** Home, End, the tail pill and the palette's jump, reading an end the log lacks first. */
   readonly #edgeJump: ConversationEdgeJump;
   readonly #teardown: Unsubscribe[] = [];
@@ -173,7 +173,7 @@ export class ViewportController {
       bodyLengthOf: options.bodyLengthOf,
       settledRowOf: options.settledRowOf,
       onHeightAccepted: () => {
-        this.#tailFollow.queueEstimatePublication();
+        this.tailFollow.queueEstimatePublication();
       },
       viewportHeightPx: () => this.scroll.geometry?.viewportHeight,
       isRowRevealing: options.isRowRevealing,
@@ -203,7 +203,8 @@ export class ViewportController {
       drawnBandScreenHeights: () => this.#drawnBand.screenHeights,
       rowReach: this.#rowReach,
     });
-    this.#tailFollow = new ViewportTailFollow({
+    this.tailFollow = new ViewportTailFollow({
+      publish: () => this.#publication.publish(),
       anchor: this.anchor,
       scroll: this.scroll,
       measurements: this.measurements,
@@ -323,10 +324,9 @@ export class ViewportController {
       reviewPullAt: (side) => this.#reviewPullAt(side),
     });
     this.#teardown.push(
-      // No publication for a scroll sample: it changes nothing the snapshot carries, and the
-      // anchor's capture is silent. A mode change reaches the tree through the anchor's own
-      // notification below.
+      // A sample publishes only when the tail's reach or the reading mode changes.
       this.scroll.subscribeToGeometry((geometry) => {
+        this.tailFollow.reviewTailReach();
         // Until a link's landing commits, the reading position is the landing's. The rows it
         // brings are not laid out yet, so a sample can read as the tail and resume following,
         // or capture another row and move the floor that keeps the landing's row.
@@ -336,7 +336,7 @@ export class ViewportController {
         if (geometry.inputAt !== undefined) this.landing.clearFlash();
         this.anchor.observeGeometry(geometry);
         if (this.anchor.state.mode === "following" && !geometry.isAtTail) {
-          this.#tailFollow.queueTailLanding();
+          this.tailFollow.queueTailLanding();
         }
         // Before the pass, so a land the pass makes narrows the band this sample widened.
         this.#drawnBand.observeGeometry(geometry);
@@ -350,7 +350,7 @@ export class ViewportController {
         this.#drawnBand.review();
       }),
       this.anchor.subscribe((state) => {
-        this.#tailFollow.noteReadingMode(state.mode);
+        this.tailFollow.noteReadingMode(state.mode);
         const heldRowKeys = this.anchor.heldRowKeys();
         const hadHeldRowKeys = this.#drawnHeldRowKeys;
         this.#drawnHeldRowKeys = heldRowKeys;
@@ -366,7 +366,7 @@ export class ViewportController {
         // the tree is told. The library re-anchors a follower when a row or the row set changes,
         // never when only the box does.
         if (this.anchor.state.mode === "following") {
-          this.#tailFollow.scrollToTail("follow-tail");
+          this.tailFollow.scrollToTail("follow-tail");
         } else {
           this.holdReadingPosition();
         }
@@ -571,7 +571,7 @@ export class ViewportController {
     return () => {
       releaseScroll();
       if (!this.#disposed && this.anchor.state.mode === "following") {
-        this.#tailFollow.scrollToTail("follow-tail");
+        this.tailFollow.scrollToTail("follow-tail");
       }
     };
   }
@@ -674,7 +674,7 @@ export class ViewportController {
       if (conditions !== undefined) {
         this.#runPass(conditions, OWN_PASS);
       }
-      this.#tailFollow.scrollToTail("jump-to-tail");
+      this.tailFollow.scrollToTail("jump-to-tail");
     };
     const tailRowKey = this.rowWindow.logTailRowKey;
     if (tailRowKey === undefined) {
@@ -829,7 +829,7 @@ export class ViewportController {
       this.landing.pendingTargetPx() ??
       (this.#deferredHold.isAnchoredHoldArmed ? this.#readingPositionTargetPx() : undefined) ??
       this.#deferredHold.compensationTargetPx ??
-      this.#tailFollow.unreachedTailPx()
+      this.tailFollow.unreachedTailPx()
     );
   }
 
@@ -856,7 +856,7 @@ export class ViewportController {
       this.#deferredHold.isHeadHoldArmed ||
       this.landing.isPending ||
       (this.anchor.state.mode === "following" &&
-        (this.scroll.geometry === undefined || this.#tailFollow.unreachedTailPx() !== undefined))
+        (this.scroll.geometry === undefined || this.tailFollow.unreachedTailPx() !== undefined))
     );
   }
 
@@ -867,6 +867,7 @@ export class ViewportController {
       rowKeys: this.#rowKeys,
       keyProjection: this.measurements.projectKeys(this.#rowKeys),
       reading: { mode, newRowCount },
+      hasLaterRows: !this.rowWindow.holdsLogTail || this.tailFollow.canScrollToTail,
       lastPrune: this.#pruneCycle.lastOutcome,
       headHeightPx: this.historyLine.heightPx,
       heldRowKeys: this.anchor.heldRowKeys(),

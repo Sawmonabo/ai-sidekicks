@@ -8,13 +8,17 @@ import type { ViewportSnapshot } from "../snapshot.js";
 /** Props for `JumpToLatest`. */
 export interface JumpToLatestProps {
   readonly snapshot: ViewportSnapshot;
+  readonly hasLaterContent: (() => boolean) | undefined;
   readonly onJumpToTail: () => void;
 }
 
-/** Offer a return as soon as the reader leaves the tail, counting only new messages. */
+/** Offer a return when it can reveal more or resume following counted arrivals. */
 export function JumpToLatest(props: JumpToLatestProps): React.JSX.Element | null {
-  const { reading } = props.snapshot;
-  if (reading.mode === "following") {
+  const { reading, hasLaterRows } = props.snapshot;
+  if (
+    reading.mode === "following" ||
+    (!hasLaterRows && reading.newRowCount === 0 && !props.hasLaterContent?.())
+  ) {
     return null;
   }
   return (

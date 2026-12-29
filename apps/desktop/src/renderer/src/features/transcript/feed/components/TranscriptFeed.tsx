@@ -619,6 +619,14 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
                             firstReadSettled={windows.firstReadSettled}
                             isShown={isDrawable}
                             hasActiveTurn={hasActiveTurn}
+                            hasLaterContent={() =>
+                              history?.state.later.hasMore ||
+                              runGroupKeys.some(
+                                (key) =>
+                                  !foldedRunGroupKeys.has(key) &&
+                                  (runCallWindows.resolvedWindowOf(key)?.laterCount ?? 0) > 0,
+                              )
+                            }
                             earlierHistoryControl={
                               history === undefined ? undefined : <LoadEarlier history={history} />
                             }

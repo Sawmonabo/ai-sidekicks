@@ -9,7 +9,7 @@
 // The comparison lives here rather than in `snapshot.ts` because it encodes which
 // members the controller rebuilds on change (rows, row keys, key projection, prune outcome and
 // held rows, the range extractor and the nested windows' band, compared by identity) and which it
-// re-reads (the two reading fields and the head height, by value).
+// re-reads (the reading fields, tail reach and head height, by value).
 
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -91,6 +91,7 @@ function sameViewportSnapshot(left: ViewportSnapshot, right: ViewportSnapshot): 
     left.nestedBandScreenHeights === right.nestedBandScreenHeights &&
     left.reading.mode === right.reading.mode &&
     left.reading.newRowCount === right.reading.newRowCount &&
+    left.hasLaterRows === right.hasLaterRows &&
     left.headHeightPx === right.headHeightPx
   );
 }

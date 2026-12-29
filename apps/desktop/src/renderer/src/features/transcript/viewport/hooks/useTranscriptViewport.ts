@@ -364,6 +364,7 @@ export function useTranscriptViewport(
   const isFollowing = snapshot.reading.mode === "following";
   const virtualizer = useDirectlyPlacedVirtualizer<HTMLElement, HTMLElement>({
     count: snapshot.keyProjection.virtualKeys.length,
+    onChange: () => controller.tailFollow.reviewTailReach(),
     // The band drawn beyond the box is measured in pixels by the range extractor, not in rows.
     overscan: 0,
     rangeExtractor: controller.virtualizerOptions.rangeExtractor,
@@ -450,6 +451,7 @@ export function useTranscriptViewport(
       return;
     }
     controller.commitPendingPositionHold(drawnRows);
+    controller.tailFollow.reviewTailReach();
     controller.virtualizerOptions.commitCatchUp(options.holdsRowJoiningView);
     if (
       savedRow !== undefined &&
