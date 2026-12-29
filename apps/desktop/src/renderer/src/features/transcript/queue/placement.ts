@@ -34,7 +34,7 @@ import {
   type SentMessage,
   type SentMessageEntry,
 } from "#renderer/store/session/sent-messages.js";
-import { appendedStretchOf } from "../window/row-positions.js";
+import { transcriptGrowthOf } from "../window/row-positions.js";
 import { SEND_FAILED_ROW_TYPE } from "../system-messages/content.js";
 import { drawsWaitingRow, isHandOffSeed, waitingRowWordsOf } from "./item-words.js";
 
@@ -125,9 +125,26 @@ export class SentMessagePlacement {
       last.retriedItemFrom === retriedItemFrom &&
       last.isTailLive === isTailLive
     ) {
-      const stretch = events === last.events ? [] : appendedStretchOf(last.events, events);
-      if (stretch !== undefined && !stretch.some(movesAMessage)) {
-        const placed: PlacedLog =
+      const growth = transcriptGrowthOf(last.events, events);
+      let placed: PlacedLog | undefined;
+      if (growth?.kind === "continuation") {
+        const held = last.placed.events;
+        if (held === last.events) {
+          placed = { ...last.placed, events };
+        } else {
+          // Earlier waiting messages can shift the row. Verify its position from either
+          // edge by identity, leaving a more involved rearrangement to the full pass.
+          const previous = last.events[growth.position]!;
+          const index =
+            held[growth.position] === previous
+              ? growth.position
+              : held.length - events.length + growth.position;
+          if (held[index] === previous)
+            placed = { ...last.placed, events: held.with(index, events[growth.position]!) };
+        }
+      } else if (growth?.kind === "append" && !growth.events.some(movesAMessage)) {
+        const stretch = growth.events;
+        placed =
           stretch.length === 0
             ? last.placed
             : {
@@ -137,18 +154,9 @@ export class SentMessagePlacement {
                 reportedKeys: NO_ROW_KEYS,
                 releasableKeys: NO_KEYS,
               };
-        this.#last = {
-          events,
-          entries,
-          items,
-          retriedItemFrom,
-          isTailLive,
-          placed,
-          hasUnanswered: queue.hasUnanswered,
-          handBackFailures: queue.handBackFailures,
-          providerAt: queue.providerAt,
-          child: queue.child,
-        };
+      }
+      if (placed !== undefined) {
+        this.#last = { ...last, events, placed };
         return placed;
       }
     }

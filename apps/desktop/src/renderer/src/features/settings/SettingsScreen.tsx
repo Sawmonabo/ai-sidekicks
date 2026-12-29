@@ -122,6 +122,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   const { arrangement, shownPane, pageRoute, isPageOpen } = useSettingsPaneArrangement({
     screen,
     pagePane,
+    frameStore,
     route,
   });
   useCommitEditedFieldOnLeave(frameStore, pagePane);

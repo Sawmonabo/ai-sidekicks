@@ -15,6 +15,8 @@ import { getWindow } from "@floating-ui/utils/dom";
 
 import { watchElementsResize } from "#renderer/lib/element-resize.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import type { SettingsShownPane } from "./useFocusShownPane.js";
 
 /** How the two panes share the screen. */
@@ -26,6 +28,7 @@ export interface SettingsPaneArrangementOptions {
   readonly screen: HTMLElement | null;
   /** The page pane, the track that overflows when the two do not fit. */
   readonly pagePane: HTMLElement | null;
+  readonly frameStore: WindowStore;
   readonly route: Extract<AppRoute, { kind: "settings" }>;
 }
 
@@ -37,20 +40,19 @@ export function useSettingsPaneArrangement(options: SettingsPaneArrangementOptio
   /** False while a narrow list tries a wider layout for measurement alone. */
   readonly isPageOpen: boolean;
 } {
-  const { screen, pagePane, route } = options;
+  const { screen, pagePane, frameStore, route } = options;
   // The bare address steps back to the list. Keep this visit's page, including
   // the original selection, mounted behind it until a different page opens.
-  const [lastPage, setLastPage] = useState(route);
   const namesPage = route.page !== undefined;
-  const pageRoute = namesPage ? route : lastPage;
+  const pageRoute = useWindowStore(frameStore, ({ routeShownBefore }) =>
+    !namesPage && routeShownBefore?.kind === "settings" && routeShownBefore.page !== undefined
+      ? routeShownBefore
+      : route,
+  );
   const [wideRoute, setWideRoute] = useState<typeof route>();
   const [arrangement, setArrangement] = useState<SettingsPaneArrangement>("side-by-side");
   // The width side by side last needed and did not get: a try narrower than it would fail.
   const neededWidthRef = useRef(0);
-
-  useLayoutEffect(() => {
-    if (namesPage) setLastPage(route);
-  }, [namesPage, route]);
 
   // Opening a different page tries its own floor. Back keeps the narrow arrangement.
   useLayoutEffect(() => {

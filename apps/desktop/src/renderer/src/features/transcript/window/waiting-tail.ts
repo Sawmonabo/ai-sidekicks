@@ -23,10 +23,14 @@ export class WaitingTailJoin {
   #rows: readonly ProjectedTranscriptRow[] = [];
   #identities: readonly ViewportRow[] = [];
   #rowsByKey: ReadonlyMap<string, ProjectedTranscriptRow> = new Map();
-  /** The joined window each window was last answered with, and the rows it joined. */
+  /** A body can grow under the same viewport identities, including with messages waiting. */
   readonly #joined = new WeakMap<
-    TranscriptWindowModel,
-    { readonly rows: readonly ProjectedTranscriptRow[]; readonly window: TranscriptWindowModel }
+    readonly ViewportRow[],
+    {
+      readonly model: TranscriptWindowModel;
+      readonly rows: readonly ProjectedTranscriptRow[];
+      readonly window: TranscriptWindowModel;
+    }
   >();
 
   /** `model` with the rows `tail`, the waiting events in the order drawn, after its own. */
@@ -38,17 +42,20 @@ export class WaitingTailJoin {
     if (this.#rows.length === 0) {
       return model;
     }
-    const held = this.#joined.get(model);
-    if (held?.rows === this.#rows) {
+    const held = this.#joined.get(model.viewportRows);
+    if (held?.model === model && held.rows === this.#rows) {
       return held.window;
     }
     const window: TranscriptWindowModel = {
       ...model,
-      viewportRows: [...model.viewportRows, ...this.#identities],
+      viewportRows:
+        held?.rows === this.#rows
+          ? held.window.viewportRows
+          : [...model.viewportRows, ...this.#identities],
       rows: [...model.rows, ...this.#rows],
       rowsByKey: new JoinedMap(model.rowsByKey, this.#rowsByKey),
     };
-    this.#joined.set(model, { rows: this.#rows, window });
+    this.#joined.set(model.viewportRows, { model, rows: this.#rows, window });
     return window;
   }
 

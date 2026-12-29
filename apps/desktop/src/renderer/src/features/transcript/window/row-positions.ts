@@ -1,7 +1,13 @@
-import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 // How one derivation's input moved since its last pass, read off the two arrays by identity, and
-// where a row sits in a list kept in log order. A stage that can apply only what moved asks these
-// first and derives whole when the answer is anything but growth at the end.
+// where a row sits in a list kept in log order.
+
+import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
+import type {
+  ProjectedSessionEvent,
+  ProjectedTranscriptRow,
+} from "#renderer/store/session/entities/vocabulary.js";
+import { isReplyBodyEvent } from "../rows/kind.js";
+import { hasSameMembers } from "./row-retention.js";
 
 /** How a row list grew: rows replaced in place by a same-id object, and the rows appended. */
 export interface RowGrowth {
@@ -11,23 +17,27 @@ export interface RowGrowth {
   readonly appendedFrom: number;
 }
 
-/**
- * The items `next` holds after the ones `previous` held, when `next` starts with exactly those
- * objects in that order; `undefined` when any of them was removed, moved or replaced.
- */
-export function appendedStretchOf<TItem>(
-  previous: readonly TItem[],
-  next: readonly TItem[],
-): readonly TItem[] | undefined {
+/** A stretch at the end or a single growing text body. Mixed changes require a full pass. */
+export function transcriptGrowthOf(
+  previous: readonly ProjectedSessionEvent[],
+  next: readonly ProjectedSessionEvent[],
+): TranscriptGrowth | undefined {
+  if (previous === next) return { kind: "append", events: [] };
   if (next.length < previous.length) {
     return undefined;
   }
+  let continued: number | undefined;
   for (let index = 0; index < previous.length; index += 1) {
-    if (previous[index] !== next[index]) {
+    const before = previous[index]!;
+    const after = next[index]!;
+    if (before === after) continue;
+    if (next.length !== previous.length || continued !== undefined || !continuesText(before, after))
       return undefined;
-    }
+    continued = index;
   }
-  return next.slice(previous.length);
+  return continued === undefined
+    ? { kind: "append", events: next.slice(previous.length) }
+    : { kind: "continuation", position: continued };
 }
 
 /** Whether two lists hold the same objects in the same order. Allocates nothing. */
@@ -102,4 +112,35 @@ export function sequenceInsertionPosition(
     }
   }
   return low;
+}
+
+type TranscriptGrowth =
+  | { readonly kind: "append"; readonly events: readonly ProjectedSessionEvent[] }
+  | { readonly kind: "continuation"; readonly position: number };
+
+// The store appends to the same live body and replaces its length and fragment watermark.
+// Compare all other fields, including the original cursor, payload and run stamp, by identity.
+function continuesText(before: ProjectedSessionEvent, after: ProjectedSessionEvent): boolean {
+  const { content, joinedThrough } = before;
+  const next = after.content;
+  return (
+    (isReplyBodyEvent(before.kind) || before.kind === "agent.thinking.updated") &&
+    before.childRunSummary === undefined &&
+    before.runStamp?.superseded === undefined &&
+    before.runStamp?.unseen === undefined &&
+    !before.isAccountMoveOmitted &&
+    joinedThrough !== undefined &&
+    after.joinedThrough !== undefined &&
+    after.joinedThrough > joinedThrough &&
+    content?.status === "available" &&
+    next?.status === "available" &&
+    content.body instanceof StreamedText &&
+    content.body === next.body &&
+    !content.body.isComplete &&
+    content.contentLength !== undefined &&
+    next.contentLength === content.body.byteLength &&
+    next.contentLength > content.contentLength &&
+    hasSameMembers(content, { ...next, contentLength: content.contentLength }) &&
+    hasSameMembers(before, { ...after, content, joinedThrough })
+  );
 }

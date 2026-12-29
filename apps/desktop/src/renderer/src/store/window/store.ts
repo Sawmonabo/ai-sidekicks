@@ -154,6 +154,8 @@ export interface WindowStoreState {
   readonly detachedReview?: RestoredReview | undefined;
   readonly detachedAction?: DetachedPaneAction;
   readonly route: AppRoute;
+  /** The previous address, used by a gone session and the page behind the Settings list. */
+  readonly routeShownBefore: AppRoute | undefined;
   /** How the current route is written to the window's history. */
   readonly routeHistoryWrite: RouteHistoryWrite;
   /**
@@ -231,8 +233,6 @@ export class WindowStore {
   readonly #paneOpenRequests: PaneOpenRequests;
   readonly #redirect: WindowStoreOptions["redirect"];
   readonly #releaseSession: WindowStoreOptions["releaseSession"];
-  /** The route shown before the current one, where a move off a gone session returns. */
-  #routeShownBefore: AppRoute | undefined = undefined;
   /**
    * The session this window had in hand before the current route, which a move off a gone session
    * puts back.
@@ -275,6 +275,7 @@ export class WindowStore {
     this.toasts = options.toasts ?? new ToastQueue();
     this.#store = createStore<WindowStoreState>(() => ({
       route: initialRoute,
+      routeShownBefore: undefined,
       layout: showRoute({ views: [], focused: 0 }, initialRoute),
       detachedPane: undefined,
       isReturningPane: false,
@@ -449,10 +450,13 @@ export class WindowStore {
       (each) => routeSessionId(each.route) === sessionId,
     );
     if (view) this.removeView(view.id);
-    if (this.lastOpenedSessionId === sessionId)
-      this.#store.setState({ lastOpenedSessionId: undefined });
-    if (this.#routeShownBefore && routeSessionId(this.#routeShownBefore) === sessionId) {
-      this.#routeShownBefore = undefined;
+    const { routeShownBefore, lastOpenedSessionId } = this.getState();
+    const wasPrevious = routeShownBefore && routeSessionId(routeShownBefore) === sessionId;
+    if (wasPrevious || lastOpenedSessionId === sessionId) {
+      this.#store.setState({
+        ...(wasPrevious ? { routeShownBefore: undefined } : {}),
+        ...(lastOpenedSessionId === sessionId ? { lastOpenedSessionId: undefined } : {}),
+      });
     }
     if (this.#lastOpenedSessionIdBefore === sessionId) this.#lastOpenedSessionIdBefore = undefined;
   }
@@ -524,12 +528,10 @@ export class WindowStore {
    * already. The leave guard is not asked: a session that never read holds no edits.
    */
   public leaveGoneSession(sessionId: string): void {
-    const before = this.#routeShownBefore;
+    const { routeShownBefore: before, routeHistoryWrite: arrival, layout } = this.getState();
     const lastOpenedSessionIdBefore = this.#lastOpenedSessionIdBefore;
     const pressedControl = this.#pressedControl;
     const openingCause = this.#openingCause;
-    const { routeHistoryWrite: arrival } = this.#store.getState();
-    const { layout } = this.getState();
     if (layout.views.length > 1 || this.activeSessionId !== sessionId) {
       this.forgetSession(sessionId);
       return;
@@ -553,11 +555,11 @@ export class WindowStore {
         this.lastOpenedSessionId ??
         (lastOpenedSessionIdBefore === sessionId ? undefined : lastOpenedSessionIdBefore);
     }
-    this.#routeShownBefore = undefined;
     this.#lastOpenedSessionIdBefore = undefined;
     const { routeWriteCount } = this.#store.getState();
     this.#store.setState({
       lastOpenedSessionId,
+      routeShownBefore: undefined,
       goneSessionRaise: {
         raisedAt: routeWriteCount,
         standsAt: routeWriteCount,
@@ -778,7 +780,6 @@ export class WindowStore {
     } = this.#store.getState();
     const isMove = !routesAreEqual(shown, route);
     if (isMove) {
-      this.#routeShownBefore = shown;
       this.#lastOpenedSessionIdBefore = lastOpenedSessionId;
       this.#pressedControl = move.pressedControl;
       this.#openingCause = undefined;
@@ -789,6 +790,7 @@ export class WindowStore {
       move.carriesGoneSessionRaise === true && goneSessionRaise?.standsAt === routeWriteCount;
     this.#store.setState({
       route,
+      ...(isMove ? { routeShownBefore: shown } : {}),
       layout: showRoute(layout, route),
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,

@@ -740,14 +740,19 @@ export class WindowStores {
       store.publishMainProcessReport(this.#latestReport);
     }
     const stopHearingRoute = store.readable.subscribe((state, previous) => {
+      const layoutChanged =
+        state.layout !== previous.layout || state.detachedPane !== previous.detachedPane;
+      if (!layoutChanged && state.route === previous.route) return;
+      // The window draws its own page. Keep other windows' snapshots stable while
+      // still notifying layout persistence and commands of every route change.
       if (
-        state.route !== previous.route ||
-        state.layout !== previous.layout ||
-        state.detachedPane !== previous.detachedPane
+        layoutChanged ||
+        state.route.kind !== previous.route.kind ||
+        routeSessionId(state.route) !== routeSessionId(previous.route)
       ) {
         this.#usedLastFirst = [...this.#usedLastFirst];
-        this.#publish();
       }
+      this.#publish();
     });
     this.#heldByWindowId.set(openWindow.windowId, { openWindow, store, stopHearingRoute });
     return store;

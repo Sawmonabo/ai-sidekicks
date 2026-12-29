@@ -9,25 +9,22 @@ import {
 /** Which runs have their own view and which calls dispatched them here. */
 export interface DispatchScope {
   readonly childRuns: ReadonlySet<string>;
-  readonly helperHandles: ReadonlySet<string>;
   readonly launches: ReadonlyMap<string, Launch>;
 }
 
 /** Keep the join stable when a reading changed only a child's activity or figures. */
 export class DispatchLaunches {
-  #scope: DispatchScope = { childRuns: new Set(), helperHandles: new Set(), launches: new Map() };
+  #scope: DispatchScope = { childRuns: new Set(), launches: new Map() };
 
   /** A launch must identify exactly one child that this conversation can open. */
   public read(links: readonly ChildRunLink[], parent: ChildRunLink | undefined): DispatchScope {
     const childRuns = new Set<string>();
-    const helperHandles = new Set<string>();
     const launches = new Map<string, Launch>();
     const ambiguous = new Set<string>();
     for (const link of links) {
       // A workflow step has no dispatcher here. Child views already read their own log.
       if (parent === undefined && link.head.ancestry.length > 0) {
         childRuns.add(link.childRunId);
-        if (link.kind === "providerChild") helperHandles.add(link.childHandle);
       }
       // The launch stays on the original carrier even when a later correction or
       // resume moves the conversation under a different parent in the tree.
@@ -42,8 +39,6 @@ export class DispatchLaunches {
     if (
       childRuns.size !== previous.childRuns.size ||
       [...childRuns].some((id) => !previous.childRuns.has(id)) ||
-      helperHandles.size !== previous.helperHandles.size ||
-      [...helperHandles].some((id) => !previous.helperHandles.has(id)) ||
       launches.size !== previous.launches.size ||
       [...launches].some(([key, child]) => {
         const held = previous.launches.get(key);
@@ -52,7 +47,7 @@ export class DispatchLaunches {
         );
       })
     )
-      this.#scope = { childRuns, helperHandles, launches };
+      this.#scope = { childRuns, launches };
     return this.#scope;
   }
 }

@@ -4,7 +4,8 @@
 // in `feed/run-group-fold.ts` runs after it.
 //
 // A log the store grew at its end is derived a stretch at a time: the appended events are projected
-// and joined to every index, and only what they touched is published anew. Anything else the store
+// and joined to every index, and only what they touched is published anew. A live text continuation
+// replaces only the projected row, keeping its position and membership. Anything else the store
 // does to its log (a rollback marking held rows, a page read before the head, a release, a fresh
 // read) derives the window again from the whole log. The run groups' headers read the store's run
 // entities, so new run facts over the same log seal again only the groups whose header they move.
@@ -54,7 +55,7 @@ import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
 import { callKey, SessionToolRows } from "./session-tools.js";
 import { ReplyIndex } from "./reply-rows.js";
-import { appendedStretchOf } from "./row-positions.js";
+import { transcriptGrowthOf } from "./row-positions.js";
 import { hasSameMembers } from "./row-retention.js";
 
 /**
@@ -134,15 +135,31 @@ export class TranscriptWindowDerivation {
     const isSameRunEntities = runEntities === this.#runEntities;
     this.#runEntities = runEntities;
     const contextChanged = messageContext !== this.#messageContext;
-    const appended =
+    const previous = this.#transcript;
+    const growth =
       held === undefined || contextChanged || dispatchScope !== this.#dispatchScope
         ? undefined
-        : transcript === this.#transcript
-          ? []
-          : appendedStretchOf(this.#transcript, transcript);
+        : transcriptGrowthOf(previous, transcript);
     this.#transcript = transcript;
     this.#messageContext = messageContext;
     this.#dispatchScope = dispatchScope;
+    if (held && isSameRunEntities && growth?.kind === "continuation") {
+      const row = this.#rowByEvent.get(previous[growth.position]!);
+      const event = transcript[growth.position]!;
+      // Only a unique, unmodified projection can bypass the joins, including child suppression.
+      if (
+        row &&
+        held.model.rowsByKey.size === held.model.rows.length &&
+        row === held.model.rowsByKey.get(event.id) &&
+        event.content !== undefined
+      ) {
+        const updated = { ...row, content: event.content };
+        this.#rowByEvent.set(event, updated);
+        held.model = held.accumulation.replaceText(updated, held.model);
+        return held.model;
+      }
+    }
+    const appended = growth?.kind === "append" ? growth.events : undefined;
     if (
       held === undefined ||
       appended === undefined ||
@@ -197,7 +214,7 @@ export function deriveTranscriptWindow(
 
 /**
  * Every index one log's window is published from, grown a stretch at a time. One accumulation
- * serves a log until the store does anything but append to it.
+ * serves a log across appends and live text continuations.
  */
 class WindowAccumulation {
   readonly #dispatchScope: DispatchScope | undefined;
@@ -366,6 +383,15 @@ class WindowAccumulation {
     return this.#runGroupIndex.admitRunEntities(runEntities) ? this.#publish(previous) : previous;
   }
 
+  /** A continuation updates the body without adding another event to any index. */
+  public replaceText(
+    row: ProjectedTranscriptRow,
+    previous: TranscriptWindowModel,
+  ): TranscriptWindowModel {
+    this.#rows.set(this.#rows.positionOf(row.id)!, row);
+    return { ...previous, rows: this.#rows.list(), rowsByKey: this.#rows.map() };
+  }
+
   /** Join `row` to every index, answering the key of the run group it joined, if any. */
   #admitRow(
     projected: ProjectedTranscriptRow,
@@ -383,12 +409,13 @@ class WindowAccumulation {
       row = { ...row, toolStatusAmbiguous: previous.toolStatusAmbiguous };
     if (previous?.hasSessionOpening && !row.hasSessionOpening)
       row = { ...row, hasSessionOpening: true };
-    if (row.kind === "run" && this.#childRuns.size > 0) {
-      // A native helper can acquire a new run when steered. Its immutable handle still
-      // identifies the earlier turns on a page that starts after the run was queued.
-      const handle =
-        runEntities[row.runId]?.runFacts?.providerChildHandle ?? queuedHelperHandle(row);
-      if (handle !== undefined && this.#dispatchScope?.helperHandles.has(handle))
+    if (row.kind === "run" && messageContext.childRunId === undefined) {
+      // A native helper owns its messages even before the child list arrives. The run
+      // facts also identify earlier turns on pages that start after their creation.
+      if (
+        (runEntities[row.runId]?.runFacts?.providerChildHandle ?? queuedHelperHandle(row)) !==
+        undefined
+      )
         this.#childRuns.add(row.runId);
       if (this.#childRuns.has(row.runId)) {
         const kind = classifyTranscriptRow(row)?.kind;

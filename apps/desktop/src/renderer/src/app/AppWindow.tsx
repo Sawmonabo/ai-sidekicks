@@ -215,7 +215,6 @@ function DiscardOnSwitch({ question }: { readonly question: SwitchQuestion }): R
 function WindowContents(props: AppWindowProps): React.JSX.Element {
   const { frameStore, bridge, appStores, appearance, hasServiceAnswered } = props;
   const ownerWindow = props.openWindow.window;
-  const hash = useLocationHash(ownerWindow);
   const { windows } = props;
   const actions = useSessionViews();
   const layout = useWindowStore(frameStore, (state) => state.layout);
@@ -224,8 +223,6 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   const route = useWindowStore(frameStore, (state) => state.route);
   const lastOpenedSessionId = useWindowStore(frameStore, (state) => state.lastOpenedSessionId);
-
-  useHashRouteBinding(frameStore, hash, ownerWindow, bridge.source === "web", bridge.machines);
 
   useGoneSessionReturn(frameStore, appStores.sessionStoreRegistry);
 
@@ -357,8 +354,17 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
         </BoundChordContext>
       </PreviewKeyContext>
       {cycle.mark ? <AccountCycle {...cycle.mark} /> : null}
+      <WindowAddress {...props} />
     </SessionViewsContext>
   );
+}
+
+/** A hash write echoes here. The shell follows only the route the window accepted. */
+function WindowAddress({ frameStore, openWindow, bridge }: AppWindowProps): null {
+  const ownerWindow = openWindow.window;
+  const hash = useLocationHash(ownerWindow);
+  useHashRouteBinding(frameStore, hash, ownerWindow, bridge.source === "web", bridge.machines);
+  return null;
 }
 
 function WindowTitle({

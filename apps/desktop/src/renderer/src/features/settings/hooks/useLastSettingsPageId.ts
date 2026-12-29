@@ -21,7 +21,9 @@ export function useLastSettingsPageId(
     (onChange: () => void) => lastSettingsPage.subscribe(onChange),
     [lastSettingsPage],
   );
-  const readPageId = useCallback(() => lastSettingsPage.pageId, [lastSettingsPage]);
-  const lastPageId = useSyncExternalStore(subscribe, readPageId, readPageId);
-  return currentPageId ?? lastPageId;
+  const readPageId = useCallback(
+    () => currentPageId ?? lastSettingsPage.pageId,
+    [currentPageId, lastSettingsPage],
+  );
+  return useSyncExternalStore(subscribe, readPageId, readPageId);
 }
